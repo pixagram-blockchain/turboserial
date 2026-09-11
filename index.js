@@ -1,170 +1,213 @@
 /**
- * TurboSerial v0.4.0 — Performance Optimizations
+ * TurboSerial v0.5.0
  *
- * Wire-format v7: adds pre-allocation counts header (backward-reads v6).
- * Optimizations: typed array views, single-pass circular detection,
- * zero-alloc string encoding (encodeInto), direct BigInt byte extraction,
- * constructor equality checks, merged packed array detect/write,
- * fast sparse detection, monomorphic fillObject, Symbol-based ctor names,
- * pre-allocated deserialize arrays.
+ * Wire format v8. Reads v6, v7 and v8 payloads; always writes v8.
+ *
+ * Changes since v0.4.0 (see REVIEW-CHANGELOG.md for the full list):
+ *   Corruption fixes
+ *     - Reader now reserves a reference slot for every object tag, in one
+ *       place, mirroring the writer exactly (Date/RegExp/Error/ArrayBuffer/
+ *       Blob previously desynchronized every later REFERENCE).
+ *     - _wV() grows the buffer itself; the four writers that emitted bytes
+ *       past the pool boundary can no longer silently drop them.
+ *     - __proto__ keys are defined as own properties on read.
+ *     - Truncated/corrupt input throws TurboSerialError; every length-
+ *       prefixed read is bounds-checked before it allocates.
+ *     - Typed-array views only share an underlying buffer when the whole
+ *       buffer was emitted.
+ *     - v6 payloads decode correctly after a v7/v8 read on the same instance.
+ *     - -0 survives packed arrays; data-URI compaction is canonical-only and
+ *       rejects non-ASCII headers; lone surrogates are written as UTF-16;
+ *       a leading U+FEFF is no longer stripped on read; DataView contents
+ *       are no longer written as length 0.
+ *   Loss fixes
+ *     - Subclasses and cross-realm objects (Node Buffer, class X extends Map,
+ *       DOMException, ...) are serialized as their nearest built-in type.
+ *     - Errors keep name, message, stack, cause, own enumerable properties
+ *       and (for AggregateError) errors; custom error classes keep their
+ *       base class and name.
+ *     - Blob/File throw instead of decoding to {_type:"Binary"}.
+ *     - `strict: true` throws on anything that cannot round-trip.
+ *   Security
+ *     - Function source is never evaluated on read (legacy payloads that
+ *       contain source are skipped). No `new Function` anywhere.
+ *   Defaults / API
+ *     - preservePropertyDescriptors now defaults to false.
+ *     - detectCircular is gone: cycles are always handled when deduplication
+ *       is on; with deduplication:false (tree mode) a cycle is reported as
+ *       E_DEPTH. serializeFunctions and compression are gone.
+ *     - simdOptimization is now packArrays (old name still accepted).
+ *     - Instances no longer retain the last payload or object graph.
+ *   Performance
+ *     - Plain objects take the fast path by default; no WeakSet; packed and
+ *       typed arrays are bulk-copied; long strings are encoded without a
+ *       3x reservation or a whole-string memmove; short ASCII strings are
+ *       copied in one pass; ASCII decode is one monomorphic function
+ *       (CSP-safe); large BigInts are extracted 64 bits at a time; integers
+ *       up to 2^47 use a 7-byte INT48 instead of 9-byte FLOAT64.
  */
 "use strict";
 
-// ── Pre-generated ASCII decoders (0–127 bytes) ───────────────────────
-const _ascDec = new Array(128);
-for (let n = 0; n < 128; n++) {
-  const a = [];
-  for (let j = 0; j < n; j++) a.push(`b[o+${j}]`);
-  _ascDec[n] = new Function("b", "o", `return String.fromCharCode(${a.join(",")});`);
+// ── Environment ───────────────────────────────────────────────────────
+const LE = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const SAB_CTOR = typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : null;
+const HAS_AGG = typeof AggregateError === "function";
+
+// ── Errors ────────────────────────────────────────────────────────────
+class TurboSerialError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "TurboSerialError";
+    this.code = code;
+  }
 }
+function fail(code, message) { throw new TurboSerialError(code, message); }
 
 // ── Float32 precision scratch ─────────────────────────────────────────
 const _f32 = new Float32Array(1);
 
-// ── Base64 codec (for data:*/*;base64,... string compaction) ──────────
-// Adapted from beatgammit/base64-js. Decodes/encodes directly into a
-// caller-supplied Uint8Array to avoid intermediate allocations.
+// ── Base64 codec (data:*/*;base64,... compaction) ─────────────────────
+// Standard alphabet only, padded, canonical trailing bits. Anything else is
+// left alone as an ordinary string so it round-trips byte for byte.
 const _b64Lookup = new Uint8Array(64);
-const _b64RevLookup = new Int8Array(256).fill(-1);
+const _b64Rev = new Int8Array(256).fill(-1);
 {
-  const code = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  for (let i = 0; i < 64; i++) {
-    const c = code.charCodeAt(i);
-    _b64Lookup[i] = c;
-    _b64RevLookup[c] = i;
-  }
-  // URL-safe variants
-  _b64RevLookup['-'.charCodeAt(0)] = 62;
-  _b64RevLookup['_'.charCodeAt(0)] = 63;
+  const code = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < 64; i++) { const c = code.charCodeAt(i); _b64Lookup[i] = c; _b64Rev[c] = i; }
 }
 
-// Compute decoded byte length for a base64 string slice [start, end) in `src`.
-// Returns -1 if the slice is not valid base64 (bad length or invalid char).
+// Decoded byte length of src[start,end), or -1 if it is not canonical base64.
 function _b64DecodedLen(src, start, end) {
   const len = end - start;
   if (len === 0 || (len & 3) !== 0) return -1;
-  // Find '=' padding
-  let validLen = len;
-  if (src.charCodeAt(end - 1) === 0x3D) {
-    validLen--;
-    if (src.charCodeAt(end - 2) === 0x3D) validLen--;
-  }
-  // Quick charset validation: scan once, also confirms no internal '='
-  for (let i = start; i < start + validLen; i++) {
-    if (_b64RevLookup[src.charCodeAt(i)] < 0) return -1;
-  }
-  const placeHoldersLen = len - validLen;
-  return ((validLen + placeHoldersLen) * 3 >> 2) - placeHoldersLen;
+  let pad = 0;
+  if (src.charCodeAt(end - 1) === 0x3D) { pad = 1; if (src.charCodeAt(end - 2) === 0x3D) pad = 2; }
+  const validEnd = end - pad;
+  for (let i = start; i < validEnd; i++) if (_b64Rev[src.charCodeAt(i)] < 0) return -1;
+  if (pad === 2 && (_b64Rev[src.charCodeAt(validEnd - 1)] & 0x0F) !== 0) return -1;
+  if (pad === 1 && (_b64Rev[src.charCodeAt(validEnd - 1)] & 0x03) !== 0) return -1;
+  return (len >> 2) * 3 - pad;
 }
 
-// Decode base64 from `src[start..end)` directly into `dst[dstPos..]`.
-// Returns the number of bytes written. Caller must have validated via _b64DecodedLen.
 function _b64DecodeInto(src, start, end, dst, dstPos) {
-  const rev = _b64RevLookup;
+  const rev = _b64Rev;
   const len = end - start;
   let validLen = len;
-  if (src.charCodeAt(end - 1) === 0x3D) {
-    validLen--;
-    if (src.charCodeAt(end - 2) === 0x3D) validLen--;
-  }
-  const placeHoldersLen = len - validLen;
-  const fullLen = placeHoldersLen > 0 ? validLen - 4 : validLen;
-  let curByte = dstPos;
-  let i = start;
+  if (src.charCodeAt(end - 1) === 0x3D) { validLen--; if (src.charCodeAt(end - 2) === 0x3D) validLen--; }
+  const pad = len - validLen;
+  const fullLen = pad > 0 ? validLen - 4 : validLen;
+  let o = dstPos, i = start;
   const fullEnd = start + fullLen;
   for (; i < fullEnd; i += 4) {
-    const tmp =
-      (rev[src.charCodeAt(i)]     << 18) |
-      (rev[src.charCodeAt(i + 1)] << 12) |
-      (rev[src.charCodeAt(i + 2)] <<  6) |
-       rev[src.charCodeAt(i + 3)];
-    dst[curByte++] = (tmp >> 16) & 0xFF;
-    dst[curByte++] = (tmp >>  8) & 0xFF;
-    dst[curByte++] =  tmp        & 0xFF;
+    const tmp = (rev[src.charCodeAt(i)] << 18) | (rev[src.charCodeAt(i + 1)] << 12) |
+                (rev[src.charCodeAt(i + 2)] << 6) | rev[src.charCodeAt(i + 3)];
+    dst[o++] = (tmp >> 16) & 0xFF; dst[o++] = (tmp >> 8) & 0xFF; dst[o++] = tmp & 0xFF;
   }
-  if (placeHoldersLen === 2) {
-    const tmp =
-      (rev[src.charCodeAt(i)]     << 2) |
-      (rev[src.charCodeAt(i + 1)] >> 4);
-    dst[curByte++] = tmp & 0xFF;
-  } else if (placeHoldersLen === 1) {
-    const tmp =
-      (rev[src.charCodeAt(i)]     << 10) |
-      (rev[src.charCodeAt(i + 1)] <<  4) |
-      (rev[src.charCodeAt(i + 2)] >>  2);
-    dst[curByte++] = (tmp >> 8) & 0xFF;
-    dst[curByte++] =  tmp       & 0xFF;
+  if (pad === 2) {
+    const tmp = (rev[src.charCodeAt(i)] << 2) | (rev[src.charCodeAt(i + 1)] >> 4);
+    dst[o++] = tmp & 0xFF;
+  } else if (pad === 1) {
+    const tmp = (rev[src.charCodeAt(i)] << 10) | (rev[src.charCodeAt(i + 1)] << 4) | (rev[src.charCodeAt(i + 2)] >> 2);
+    dst[o++] = (tmp >> 8) & 0xFF; dst[o++] = tmp & 0xFF;
   }
-  return curByte - dstPos;
+  return o - dstPos;
 }
 
-// Encode `src[srcPos..srcPos+byteLen)` to base64. Returns a String.
-// Uses String.fromCharCode chunking, same approach as fromByteArray.
 function _b64EncodeFrom(src, srcPos, byteLen) {
   const lk = _b64Lookup;
-  const extraBytes = byteLen % 3;
-  const fullLen = byteLen - extraBytes;
-  // 4 base64 chars per 3 src bytes + padding for tail
+  const extra = byteLen % 3, fullLen = byteLen - extra;
   const outLen = ((byteLen + 2) / 3 | 0) * 4;
   const out = new Uint8Array(outLen);
   let o = 0;
   const end = srcPos + fullLen;
   for (let i = srcPos; i < end; i += 3) {
-    const tmp =
-      ((src[i]     << 16) & 0xFF0000) |
-      ((src[i + 1] <<  8) & 0x00FF00) |
-       (src[i + 2]        & 0x0000FF);
-    out[o++] = lk[(tmp >> 18) & 0x3F];
-    out[o++] = lk[(tmp >> 12) & 0x3F];
-    out[o++] = lk[(tmp >>  6) & 0x3F];
-    out[o++] = lk[ tmp        & 0x3F];
+    const tmp = ((src[i] << 16) & 0xFF0000) | ((src[i + 1] << 8) & 0x00FF00) | (src[i + 2] & 0x0000FF);
+    out[o++] = lk[(tmp >> 18) & 0x3F]; out[o++] = lk[(tmp >> 12) & 0x3F];
+    out[o++] = lk[(tmp >> 6) & 0x3F];  out[o++] = lk[tmp & 0x3F];
   }
-  if (extraBytes === 1) {
+  if (extra === 1) {
     const tmp = src[srcPos + byteLen - 1];
-    out[o++] = lk[tmp >> 2];
-    out[o++] = lk[(tmp << 4) & 0x3F];
-    out[o++] = 0x3D; // '='
-    out[o++] = 0x3D; // '='
-  } else if (extraBytes === 2) {
+    out[o++] = lk[tmp >> 2]; out[o++] = lk[(tmp << 4) & 0x3F]; out[o++] = 0x3D; out[o++] = 0x3D;
+  } else if (extra === 2) {
     const tmp = (src[srcPos + byteLen - 2] << 8) | src[srcPos + byteLen - 1];
-    out[o++] = lk[tmp >> 10];
-    out[o++] = lk[(tmp >> 4) & 0x3F];
-    out[o++] = lk[(tmp << 2) & 0x3F];
-    out[o++] = 0x3D; // '='
+    out[o++] = lk[tmp >> 10]; out[o++] = lk[(tmp >> 4) & 0x3F]; out[o++] = lk[(tmp << 2) & 0x3F]; out[o++] = 0x3D;
   }
-  // Build string in chunks to avoid arg-count limits on fromCharCode
-  let result = "";
-  const CHUNK = 8192;
-  for (let i = 0; i < outLen; i += CHUNK) {
-    result += String.fromCharCode.apply(null, out.subarray(i, Math.min(i + CHUNK, outLen)));
-  }
-  return result;
+  return _charsToString(out, 0, outLen);
 }
 
-// Min base64 payload length to bother with the data-URI compaction path.
-// Below this, the header overhead eats the savings.
 const _DATA_URI_MIN_PAYLOAD = 32;
 
-// ── Well-known symbols ────────────────────────────────────────────────
-const WELLKNOWN_SYMBOLS = new Map();
-const WELLKNOWN_BY_NAME = new Map();
-for (const n of [
-  'asyncIterator','hasInstance','isConcatSpreadable','iterator','match',
-  'matchAll','replace','search','species','split','toPrimitive','toStringTag','unscopables'
-]) {
-  const s = Symbol[n];
-  if (s) { WELLKNOWN_SYMBOLS.set(s, n); WELLKNOWN_BY_NAME.set(n, s); }
+// ── String helpers ────────────────────────────────────────────────────
+const _fcc = String.fromCharCode;
+
+// Build a string from code units in `arr[o, o+n)` (Uint8Array or Uint16Array).
+function _charsToString(arr, o, n) {
+  let s = "";
+  for (let i = o, end = o + n; i < end; i += 8192) s += _fcc.apply(null, arr.subarray(i, Math.min(i + 8192, end)));
+  return s;
 }
 
-// ── Type constants (identical to v0.1.0) ──────────────────────────────
+// ASCII bytes -> string. One monomorphic function instead of 128 generated ones.
+// Measured: direct fromCharCode wins to ~8 bytes, an 8-at-a-time loop to ~32, TextDecoder above.
+function _asciiStr(b, o, n, dec) {
+  switch (n) {
+    case 0: return "";
+    case 1: return _fcc(b[o]);
+    case 2: return _fcc(b[o], b[o + 1]);
+    case 3: return _fcc(b[o], b[o + 1], b[o + 2]);
+    case 4: return _fcc(b[o], b[o + 1], b[o + 2], b[o + 3]);
+    case 5: return _fcc(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4]);
+    case 6: return _fcc(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5]);
+    case 7: return _fcc(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6]);
+    case 8: return _fcc(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]);
+  }
+  if (n > 32) return dec.decode(b.subarray(o, o + n));
+  let s = "";
+  const end = o + n;
+  for (; o + 8 <= end; o += 8) s += _fcc(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]);
+  for (; o < end; o++) s += _fcc(b[o]);
+  return s;
+}
+
+// UTF-16LE bytes -> string, preserving lone surrogates (TextDecoder would not).
+function _utf16Str(b, o, n) {
+  const u16 = new Uint16Array(n);
+  if (LE) new Uint8Array(u16.buffer).set(b.subarray(o, o + n * 2));
+  else for (let i = 0; i < n; i++) u16[i] = b[o + 2 * i] | (b[o + 2 * i + 1] << 8);
+  return _charsToString(u16, 0, n);
+}
+
+const _isWellFormed = typeof String.prototype.isWellFormed === "function"
+  ? (s) => s.isWellFormed()
+  : (s) => {
+      for (let i = 0, n = s.length; i < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0xD800 || c > 0xDFFF) continue;
+        if (c > 0xDBFF) return false;                       // lone low surrogate
+        const d = i + 1 < n ? s.charCodeAt(i + 1) : 0;
+        if (d < 0xDC00 || d > 0xDFFF) return false;         // lone high surrogate
+        i++;
+      }
+      return true;
+    };
+
+// ── Well-known symbols (built from the runtime, so new ones are covered) ─
+const WELLKNOWN_SYMBOLS = new Map();
+const WELLKNOWN_BY_NAME = new Map();
+for (const n of Object.getOwnPropertyNames(Symbol)) {
+  const s = Symbol[n];
+  if (typeof s === "symbol") { WELLKNOWN_SYMBOLS.set(s, n); WELLKNOWN_BY_NAME.set(n, s); }
+}
+
+// ── Type constants ────────────────────────────────────────────────────
 const T = {
   NULL:0x00,UNDEFINED:0x01,FALSE:0x02,TRUE:0x03,
   INT8:0x10,INT16:0x11,INT32:0x12,UINT32:0x13,FLOAT32:0x14,FLOAT64:0x15,
-  NAN:0x16,INFINITY:0x17,NEG_INFINITY:0x18,NEG_ZERO:0x19,VARINT:0x1A,
+  NAN:0x16,INFINITY:0x17,NEG_INFINITY:0x18,NEG_ZERO:0x19,INT48:0x1A,
   BIGINT_POS_SMALL:0x20,BIGINT_NEG_SMALL:0x21,BIGINT_POS_LARGE:0x22,BIGINT_NEG_LARGE:0x23,
   STRING_EMPTY:0x30,STRING_ASCII_TINY:0x31,STRING_ASCII_SHORT:0x32,STRING_ASCII_LONG:0x33,
   STRING_UTF8_TINY:0x34,STRING_UTF8_SHORT:0x35,STRING_UTF8_LONG:0x36,STRING_REF:0x37,
-  STRING_DATA_URI_B64:0x38,
+  STRING_DATA_URI_B64:0x38,STRING_UTF16:0x39,
   ARRAY_EMPTY:0x40,ARRAY_DENSE:0x41,ARRAY_SPARSE:0x42,
   ARRAY_PACKED_I8:0x43,ARRAY_PACKED_I16:0x44,ARRAY_PACKED_I32:0x45,
   ARRAY_PACKED_F32:0x46,ARRAY_PACKED_F64:0x47,
@@ -179,231 +222,277 @@ const T = {
   ERROR:0xA0,EVAL_ERROR:0xA1,RANGE_ERROR:0xA2,REFERENCE_ERROR:0xA3,
   SYNTAX_ERROR:0xA4,TYPE_ERROR:0xA5,URI_ERROR:0xA6,AGGREGATE_ERROR:0xA7,CUSTOM_ERROR:0xA8,
   REGEXP:0xB0,
-  BLOB:0xC0,FILE:0xC1,
-  REFERENCE:0xD0,CIRCULAR_REF:0xD1,
+  BLOB:0xC0,FILE:0xC1,                      // legacy read only
+  REFERENCE:0xD0,CIRCULAR_REF:0xD1,         // CIRCULAR_REF: legacy read only
   SYMBOL:0xE0,SYMBOL_GLOBAL:0xE1,SYMBOL_WELLKNOWN:0xE2,SYMBOL_NO_DESC:0xE3,
   FUNCTION_PLACEHOLDER:0xF0,
 };
 
-const GM = 0xF0; // group mask
-
 // ── Lookup tables ─────────────────────────────────────────────────────
-const BPE = [];
-const TCTOR = [];
+const TA_NAMES = ["Uint8Array","Int8Array","Uint8ClampedArray","Uint16Array","Int16Array",
+  "Uint32Array","Int32Array","Float32Array","Float64Array","BigInt64Array","BigUint64Array","DataView"];
+const BPE = [];            // bytes per element by tag
+const TCTOR = [];          // constructor by tag
+const CTOR_MAP = new Map();   // exact constructor -> tag
+const TAG_BY_NAME = new Map();// toStringTag / class name -> tag (cross-realm)
 {
-  const e = [
-    [0x60,1,'Uint8Array'],[0x61,1,'Int8Array'],[0x62,1,'Uint8ClampedArray'],
-    [0x63,2,'Uint16Array'],[0x64,2,'Int16Array'],[0x65,4,'Uint32Array'],
-    [0x66,4,'Int32Array'],[0x67,4,'Float32Array'],[0x68,8,'Float64Array'],
-    [0x69,8,'BigInt64Array'],[0x6A,8,'BigUint64Array'],[0x6B,1,'DataView'],
-    [0x43,1,null],[0x44,2,null],[0x45,4,null],[0x46,4,null],[0x47,8,null],
-  ];
-  for (const [t,b,name] of e) {
-    BPE[t] = b;
-    if (name && globalThis[name]) TCTOR[t] = globalThis[name];
+  const bpe = [1,1,1,2,2,4,4,4,8,8,8,1];
+  for (let i = 0; i < TA_NAMES.length; i++) {
+    const t = 0x60 + i, c = globalThis[TA_NAMES[i]];
+    BPE[t] = bpe[i];
+    TAG_BY_NAME.set(TA_NAMES[i], t);
+    if (c) { TCTOR[t] = c; CTOR_MAP.set(c, t); }
   }
-}
+  BPE[T.ARRAY_PACKED_I8] = 1; BPE[T.ARRAY_PACKED_I16] = 2; BPE[T.ARRAY_PACKED_I32] = 4;
+  BPE[T.ARRAY_PACKED_F32] = 4; BPE[T.ARRAY_PACKED_F64] = 8;
 
-const CTOR_MAP = new Map();
-{
-  const pairs = [
-    [Date,T.DATE],[RegExp,T.REGEXP],[Map,T.MAP],[Set,T.SET],[ArrayBuffer,T.ARRAYBUFFER],
-  ];
-  const ta = ['Uint8Array','Int8Array','Uint8ClampedArray','Uint16Array','Int16Array',
-    'Uint32Array','Int32Array','Float32Array','Float64Array','BigInt64Array','BigUint64Array','DataView'];
-  for (const [c,t] of pairs) CTOR_MAP.set(c,t);
-  for (let i = 0; i < ta.length; i++) { const c = globalThis[ta[i]]; if (c) CTOR_MAP.set(c, 0x60+i); }
-  if (globalThis.SharedArrayBuffer) CTOR_MAP.set(SharedArrayBuffer, T.SHAREDARRAYBUFFER);
+  const pairs = [[Date,T.DATE],[RegExp,T.REGEXP],[Map,T.MAP],[Set,T.SET],[ArrayBuffer,T.ARRAYBUFFER],
+    [Error,T.ERROR],[EvalError,T.EVAL_ERROR],[RangeError,T.RANGE_ERROR],[ReferenceError,T.REFERENCE_ERROR],
+    [SyntaxError,T.SYNTAX_ERROR],[TypeError,T.TYPE_ERROR],[URIError,T.URI_ERROR]];
+  if (SAB_CTOR) pairs.push([SAB_CTOR, T.SHAREDARRAYBUFFER]);
+  if (HAS_AGG) pairs.push([AggregateError, T.AGGREGATE_ERROR]);
+  for (const [c, t] of pairs) { CTOR_MAP.set(c, t); TAG_BY_NAME.set(c.name, t); }
 }
-
 const ERR_CTORS = {
-  [T.ERROR]:Error,[T.EVAL_ERROR]:EvalError,[T.RANGE_ERROR]:RangeError,
-  [T.REFERENCE_ERROR]:ReferenceError,[T.SYNTAX_ERROR]:SyntaxError,
-  [T.TYPE_ERROR]:TypeError,[T.URI_ERROR]:URIError,
+  [T.ERROR]:Error,[T.EVAL_ERROR]:EvalError,[T.RANGE_ERROR]:RangeError,[T.REFERENCE_ERROR]:ReferenceError,
+  [T.SYNTAX_ERROR]:SyntaxError,[T.TYPE_ERROR]:TypeError,[T.URI_ERROR]:URIError,
+  [T.AGGREGATE_ERROR]: HAS_AGG ? AggregateError : Error,
 };
-const ERR_NAMES = new Map([
-  ['Error',T.ERROR],['EvalError',T.EVAL_ERROR],['RangeError',T.RANGE_ERROR],
-  ['ReferenceError',T.REFERENCE_ERROR],['SyntaxError',T.SYNTAX_ERROR],
-  ['TypeError',T.TYPE_ERROR],['URIError',T.URI_ERROR],['AggregateError',T.AGGREGATE_ERROR],
-]);
+// Duck-type confirmation for cross-realm classification via Object.prototype.toString.
+const CROSS_REALM_CHECK = {
+  Date: (v) => typeof v.getTime === "function",
+  RegExp: (v) => typeof v.source === "string" && typeof v.flags === "string",
+  Map: (v) => typeof v.entries === "function" && typeof v.set === "function" && typeof v.size === "number",
+  Set: (v) => typeof v.values === "function" && typeof v.add === "function" && typeof v.size === "number",
+  ArrayBuffer: (v) => typeof v.byteLength === "number" && typeof v.slice === "function",
+  SharedArrayBuffer: (v) => typeof v.byteLength === "number",
+  Error: (v) => typeof v.message === "string",
+};
 
-const MAGIC = 0x54425236; // TBR6
-const ctorSymbol = Symbol.for('__TurboSerial_Ctor');
+// ── Brand checks (internal-slot tests; `constructor` and prototypes are spoofable) ──
+const _getTime = Date.prototype.getTime;
+const _mapHas = Map.prototype.has, _setHas = Set.prototype.has;
+const _abLen = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+const _sabLen = SAB_CTOR ? Object.getOwnPropertyDescriptor(SAB_CTOR.prototype, "byteLength").get : null;
+const _objToString = Object.prototype.toString;
+function _dateValue(v) { try { return _getTime.call(v); } catch (e) { return undefined; } }
+function _isMap(v) { try { _mapHas.call(v, undefined); return true; } catch (e) { return false; } }
+function _isSet(v) { try { _setHas.call(v, undefined); return true; } catch (e) { return false; } }
+function _bufferLength(v, t) {
+  try { return t === T.ARRAYBUFFER ? _abLen.call(v) : _sabLen ? _sabLen.call(v) : undefined; } catch (e) { return undefined; }
+}
+// Real errors carry [[ErrorData]]; platform errors (DOMException) are Error instances with a string message.
+function _isErrorObject(v) { return _objToString.call(v) === "[object Error]" || (v instanceof Error && typeof v.message === "string"); }
+
+const MAGIC = 0x54425236;      // appears as "6RBT" on the wire; kept for compatibility
+const VERSION = 8;
+const HEADER_LEN = 17;         // magic(4) version(1) refCount(4) strCount(4) bufCount(4)
+const MAX_BUFFER = 0xFFFFFFFF; // everything on the wire is varint-addressed (32-bit)
+const MAX_PREALLOC = 1 << 20;  // header counts above this are not pre-allocated
+const ctorSymbol = Symbol.for("__TurboSerial_Ctor");
+
+const _placeholderFn = function () { throw new TurboSerialError("E_FUNCTION", "This function was not serialized"); };
+
+function _setProp(obj, key, value) {
+  if (key === "__proto__") Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
+  else obj[key] = value;
+}
+
+// Nearest built-in type for subclasses and cross-realm objects; undefined if none.
+function _classify(value) {
+  let p = Object.getPrototypeOf(value);
+  while (p !== null) {
+    const c = p.constructor;
+    if (typeof c === "function") { const t = CTOR_MAP.get(c); if (t !== undefined) return t; }
+    p = Object.getPrototypeOf(p);
+  }
+  if (ArrayBuffer.isView(value)) return TAG_BY_NAME.get(value[Symbol.toStringTag]);
+  const name = Object.prototype.toString.call(value).slice(8, -1);
+  const check = CROSS_REALM_CHECK[name];
+  return check && check(value) ? TAG_BY_NAME.get(name) : undefined;
+}
+
+// Write `v` as a varint of exactly `width` bytes at `p` (non-minimal encodings are
+// valid input for _rV). Used to patch a count whose final value is <= the reserved one.
+function _patchV(buf, p, v, width) {
+  for (let i = 0; i < width - 1; i++) { buf[p + i] = (v & 0x7F) | 0x80; v >>>= 7; }
+  buf[p + width - 1] = v & 0x7F;
+}
 
 // ── TurboSerial ───────────────────────────────────────────────────────
 class TurboSerial {
+  /**
+   * @param {object} [options]
+   * @param {boolean} [options.deduplication=true]  Track object/string identity: shared references and cycles round-trip.
+   *        With false ("tree mode") nothing is tracked; a cycle is reported as E_DEPTH.
+   * @param {boolean} [options.shareArrayBuffers=true]  Views over one ArrayBuffer stay views over one buffer.
+   * @param {boolean} [options.packArrays=true]  Numeric JS arrays (>= 8 elements) are stored as packed binary.
+   * @param {boolean} [options.allowFunction=false]  Functions become throwing placeholders instead of undefined.
+   * @param {boolean} [options.preservePropertyDescriptors=false]  Keep non-enumerable/non-writable/non-configurable data
+   *        properties and symbol keys of plain objects (slower).
+   * @param {boolean} [options.assumePlainObjects=false]  Skip the descriptor scan even when descriptors are preserved.
+   * @param {boolean} [options.sortKeys=false]  Deterministic output for plain objects.
+   * @param {boolean} [options.strict=false]  Throw (E_UNSUPPORTED) instead of degrading: functions, class instances,
+   *        accessors, unknown exotic objects.
+   * @param {number}  [options.maxDepth=1024]  Nesting limit on both write and read.
+   * @param {number}  [options.memoryPoolSize=65536]  Initial scratch buffer size.
+   */
   constructor(options = {}) {
+    const o = options;
+    const pack = o.packArrays !== undefined ? !!o.packArrays : o.simdOptimization !== false;
     this.options = {
-      compression: options.compression || false,
-      deduplication: options.deduplication !== false,
-      shareArrayBuffers: options.shareArrayBuffers !== false,
-      simdOptimization: options.simdOptimization !== false,
-      detectCircular: options.detectCircular !== false,
-      allowFunction: options.allowFunction || false,
-      serializeFunctions: options.serializeFunctions || false,
-      preservePropertyDescriptors: options.preservePropertyDescriptors !== false,
-      assumePlainObjects: options.assumePlainObjects || false,
-      sortKeys: options.sortKeys || false,
-      memoryPoolSize: options.memoryPoolSize || 65536,
-      ...options
+      deduplication: o.deduplication !== false,
+      shareArrayBuffers: o.shareArrayBuffers !== false,
+      packArrays: pack,
+      allowFunction: !!o.allowFunction,
+      preservePropertyDescriptors: !!o.preservePropertyDescriptors,
+      assumePlainObjects: !!o.assumePlainObjects,
+      sortKeys: !!o.sortKeys,
+      strict: !!o.strict,
+      maxDepth: o.maxDepth > 0 ? o.maxDepth | 0 : 1024,
+      memoryPoolSize: o.memoryPoolSize > 0 ? Math.max(o.memoryPoolSize | 0, 1024) : 65536,
     };
-    if (!this.options.allowFunction) this.options.serializeFunctions = false;
 
-    // T1.4 — hoist hot options into direct instance fields. Property
-    // chains like `this.options.deduplication` are megamorphic on the
-    // options object's hidden class and add ~5 ns per access; direct
-    // instance booleans are one inline load. Read by writeValue / _wObj
-    // / _wStrDedup / _wPlainObj on every value, so this matters.
-    const o = this.options;
-    this._dedup            = o.deduplication;
-    this._detectCircular   = o.detectCircular;
-    this._shareBufs        = o.shareArrayBuffers;
-    this._allowFn          = o.allowFunction;
-    this._serializeFn      = o.serializeFunctions;
-    this._preserveDescs    = o.preservePropertyDescriptors;
-    this._assumePlain      = o.assumePlainObjects;
-    this._sortKeys         = o.sortKeys;
-    this._simd             = o.simdOptimization;
+    // Hot options as direct fields (monomorphic loads).
+    this._dedup        = this.options.deduplication;
+    this._shareBufs    = this.options.shareArrayBuffers;
+    this._pack         = this.options.packArrays;
+    this._allowFn      = this.options.allowFunction;
+    this._preserveDescs= this.options.preservePropertyDescriptors;
+    this._assumePlain  = this.options.assumePlainObjects;
+    this._sortKeys     = this.options.sortKeys;
+    this._strict       = this.options.strict;
+    this._maxDepth     = this.options.maxDepth;
 
-    const sz = Math.max(this.options.memoryPoolSize, 65536);
-    this.buf = new Uint8Array(sz);
-    this.dv = new DataView(this.buf.buffer);
-    this.f64 = new Float64Array(this.buf.buffer);
-    this.f32 = new Float32Array(this.buf.buffer);
-    this.i32 = new Int32Array(this.buf.buffer);
-    this.i16 = new Int16Array(this.buf.buffer);
+    // Write state
+    this._setBuffer(this.options.memoryPoolSize);
     this.pos = 0;
     this.enc = new TextEncoder();
-    this.dec = new TextDecoder();
-    // Serialize tracking
+    this.dec = new TextDecoder("utf-8", { ignoreBOM: true });   // ignoreBOM:true = do NOT strip a leading U+FEFF
     this.refs = new Map();
-    this.ancestors = new WeakSet();
     this.strings = new Map();
     this.buffers = new Map();
-    // Deserialize state
-    this.deserializeRefs = null;
-    this.deserializeStrings = null;
-    this.deserializeBuffers = null;
-    this.buffer = null;
-    this.view = null;
+    this._depth = 0;
+
+    // Read state (only populated during deserialize)
+    this.buffer = null; this.view = null; this.end = 0; this._ver = 0;
+    this._refs = null; this._strs = null; this._bufs = null;
+    this._ri = 0; this._si = 0; this._bi = 0;
   }
 
-  // ── Ensure capacity (grows buffer if needed) ──────────────────────
+  _setBuffer(size) {
+    this.buf = new Uint8Array(size);
+    this.dv = new DataView(this.buf.buffer);
+  }
+
+  // Ensure `need` more bytes fit after this.pos.
   _grow(need) {
     const req = this.pos + need;
     if (req <= this.buf.length) return;
+    if (req > MAX_BUFFER) fail("E_TOO_LARGE", `Serialized size would exceed ${MAX_BUFFER} bytes`);
     let ns = this.buf.length;
-    while (ns < req) ns = ns << 1;
+    while (ns < req) ns *= 2;
+    if (ns > MAX_BUFFER) ns = MAX_BUFFER;
     const nb = new Uint8Array(ns);
     nb.set(this.buf.subarray(0, this.pos));
     this.buf = nb;
     this.dv = new DataView(nb.buffer);
-    this.f64 = new Float64Array(nb.buffer);
-    this.f32 = new Float32Array(nb.buffer);
-    this.i32 = new Int32Array(nb.buffer);
-    this.i16 = new Int16Array(nb.buffer);
   }
 
   // ── Public API ────────────────────────────────────────────────────
 
-  // Internal: writes header + value into this.buf, leaves this.pos at end.
-  // Used by both serialize() (which copies) and serializeView() (zero-copy).
+  serialize(value) {
+    try { this._writeAll(value); return this.buf.slice(0, this.pos); }
+    finally { this._clearWriteState(); }
+  }
+
+  // Zero-copy variant: a view into the internal buffer, valid until the next
+  // serialize/serializeView/resetMemory call on this instance.
+  serializeView(value) {
+    try { this._writeAll(value); return this.buf.subarray(0, this.pos); }
+    finally { this._clearWriteState(); }
+  }
+
+  deserialize(input) {
+    let u8;
+    if (ArrayBuffer.isView(input)) {
+      u8 = input.constructor === Uint8Array ? input : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    } else if (input instanceof ArrayBuffer || (SAB_CTOR && input instanceof SAB_CTOR)) {
+      u8 = new Uint8Array(input);
+    } else {
+      fail("E_INPUT", "deserialize() expects a Uint8Array, ArrayBuffer or ArrayBufferView");
+    }
+    const n = u8.byteLength;
+    if (n < 5) fail("E_TRUNCATED", "Payload shorter than the TurboSerial header");
+    const view = new DataView(u8.buffer, u8.byteOffset, n);
+    if (view.getUint32(0, true) !== MAGIC) fail("E_MAGIC", "Invalid TurboSerial data");
+    const ver = u8[4];
+    let refCount = 0, strCount = 0, bufCount = 0, pos;
+    if (ver === 8 || ver === 7) {
+      if (n < HEADER_LEN) fail("E_TRUNCATED", "Payload shorter than the TurboSerial header");
+      refCount = view.getUint32(5, true);
+      strCount = view.getUint32(9, true);
+      bufCount = view.getUint32(13, true);
+      // Every registered item occupies at least one byte, so this is a free sanity bound.
+      if (refCount + strCount + bufCount > n) fail("E_CORRUPT", "Header counts exceed payload size");
+      pos = HEADER_LEN;
+    } else if (ver === 6) {
+      pos = 5;
+    } else {
+      fail("E_VERSION", `Unsupported TurboSerial format version ${ver}`);
+    }
+    this.buffer = u8; this.view = view; this.end = n; this.pos = pos; this._ver = ver;
+    this._refs = refCount && refCount <= MAX_PREALLOC ? new Array(refCount) : [];
+    this._strs = strCount && strCount <= MAX_PREALLOC ? new Array(strCount) : [];
+    this._bufs = bufCount && bufCount <= MAX_PREALLOC ? new Array(bufCount) : [];
+    this._ri = 0; this._si = 0; this._bi = 0; this._depth = 0;
+    try {
+      const v = this.readValue();
+      if (this.pos !== this.end) fail("E_TRAILING", `${this.end - this.pos} unexpected trailing byte(s)`);
+      return v;
+    } finally {
+      this.buffer = null; this.view = null; this.end = 0;
+      this._refs = null; this._strs = null; this._bufs = null;
+    }
+  }
+
+  resetState() { this._clearWriteState(); this.pos = 0; }
+
+  resetMemory(opts = {}) {
+    this._setBuffer(opts.shrink ? this.options.memoryPoolSize : this.buf.length);
+    this.pos = 0;
+    this._clearWriteState();
+    return this;
+  }
+
+  _clearWriteState() {
+    if (this.refs.size) this.refs.clear();
+    if (this.strings.size) this.strings.clear();
+    if (this.buffers.size) this.buffers.clear();
+    this._depth = 0;
+  }
+
   _writeAll(value) {
-    this.resetState();
-    // Header: magic(4) + version(1) + refCount(4) + strCount(4) + bufCount(4) = 17 bytes
-    this._grow(17);
+    this.pos = HEADER_LEN;
+    this._depth = 0;
     this.dv.setUint32(0, MAGIC, true);
-    this.buf[4] = 7; // Version 7: includes pre-allocation counts
-    this.pos = 17; // Skip past count placeholders
+    this.buf[4] = VERSION;
     this.writeValue(value);
-    // Patch counts into header now that we know them
     this.dv.setUint32(5, this.refs.size, true);
     this.dv.setUint32(9, this.strings.size, true);
     this.dv.setUint32(13, this.buffers.size, true);
   }
 
-  serialize(value) {
-    this._writeAll(value);
-    return this.buf.slice(0, this.pos);
-  }
-
-  // Zero-copy variant. Returns a subarray view into the internal buffer.
-  // The returned view is INVALIDATED on the next serialize/serializeView
-  // call on this instance (the buffer may be overwritten or reallocated).
-  // Use this when handing bytes directly to a sink (network/disk write,
-  // hash, base64-encode) that won't retain them past the next call.
-  serializeView(value) {
-    this._writeAll(value);
-    return this.buf.subarray(0, this.pos);
-  }
-
-  deserialize(input) {
-    this.buffer = (input.constructor === Uint8Array) ? input : new Uint8Array(input);
-    this.view = new DataView(this.buffer.buffer, this.buffer.byteOffset, this.buffer.byteLength);
-    this.pos = 0;
-    const magic = this.view.getUint32(0, true);
-    if (magic !== MAGIC) throw new Error("Invalid TurboSerial data");
-    const version = this.buffer[4];
-    if (version === 7) {
-      // Opt 10: Pre-allocate arrays from header counts
-      const refCount = this.view.getUint32(5, true);
-      const strCount = this.view.getUint32(9, true);
-      const bufCount = this.view.getUint32(13, true);
-      this.deserializeRefs = new Array(refCount);
-      this.deserializeStrings = new Array(strCount);
-      this.deserializeBuffers = new Array(bufCount);
-      this._drIdx = 0;
-      this._dsIdx = 0;
-      this._dbIdx = 0;
-      this.pos = 17;
-    } else if (version === 6) {
-      // Backward-compatible with v6 format
-      this.deserializeRefs = [];
-      this.deserializeStrings = [];
-      this.deserializeBuffers = [];
-      this._drIdx = -1; // sentinel: use push() mode
-      this.pos = 5;
-    } else {
-      throw new Error(`Unsupported version: ${version}`);
-    }
-    return this.readValue();
-  }
-
-  resetState() {
-    this.pos = 0;
-    this.refs.clear();
-    this.ancestors = new WeakSet();
-    this.strings.clear();
-    this.buffers.clear();
-  }
-
-  resetMemory(opts = {}) {
-    const sz = opts.shrink ? Math.max(this.options.memoryPoolSize || 65536, 256) : this.buf.length;
-    this.buf = new Uint8Array(sz);
-    this.dv = new DataView(this.buf.buffer);
-    this.f64 = new Float64Array(this.buf.buffer);
-    this.f32 = new Float32Array(this.buf.buffer);
-    this.i32 = new Int32Array(this.buf.buffer);
-    this.i16 = new Int16Array(this.buf.buffer);
-    this.pos = 0;
-    this.refs.clear();
-    this.ancestors = new WeakSet();
-    this.strings.clear();
-    this.buffers.clear();
-    if (this.deserializeRefs) { this.deserializeRefs.length = 0; this.deserializeRefs = null; }
-    if (this.deserializeStrings) { this.deserializeStrings.length = 0; this.deserializeStrings = null; }
-    if (this.deserializeBuffers) { this.deserializeBuffers.length = 0; this.deserializeBuffers = null; }
-    return this;
-  }
-
-  // ── Write: varint ─────────────────────────────────────────────────
+  // ── Write: varint (self-growing) ──────────────────────────────────
 
   _wV(v) {
+    if (!(v <= 0xFFFFFFFF && v >= 0)) fail("E_TOO_LARGE", `Value ${v} does not fit a 32-bit varint`);
     v = v >>> 0;
+    if (this.pos + 5 > this.buf.length) this._grow(5);
     const b = this.buf;
     let p = this.pos;
     if (v < 0x80) { b[p] = v; this.pos = p + 1; return; }
-    if (v < 0x4000) { b[p] = (v & 0x7F) | 0x80; b[p+1] = v >>> 7; this.pos = p + 2; return; }
+    if (v < 0x4000) { b[p] = (v & 0x7F) | 0x80; b[p + 1] = v >>> 7; this.pos = p + 2; return; }
     while (v >= 0x80) { b[p++] = (v & 0x7F) | 0x80; v >>>= 7; }
     b[p++] = v;
     this.pos = p;
@@ -412,63 +501,48 @@ class TurboSerial {
   // ── Write: main dispatch ──────────────────────────────────────────
 
   writeValue(value) {
-    // Inline primitives
-    if (value === null) { this._grow(1); this.buf[this.pos++] = 0x00; return; }
-    if (value === undefined) { this._grow(1); this.buf[this.pos++] = 0x01; return; }
-
-    const tp = typeof value;
-    if (tp === "boolean") { this._grow(1); this.buf[this.pos++] = value ? 0x03 : 0x02; return; }
-    if (tp === "number") { this._wNum(value); return; }
-    if (tp === "string") { this._wStrDedup(value); return; }
-    if (tp === "bigint") { this._wBigInt(value); return; }
-
-    if (tp === "symbol") {
-      this._grow(2);
-      const key = Symbol.keyFor(value);
-      if (key !== undefined) { this.buf[this.pos++] = T.SYMBOL_GLOBAL; this.writeValue(key); }
-      else if (WELLKNOWN_SYMBOLS.has(value)) { this.buf[this.pos++] = T.SYMBOL_WELLKNOWN; this.writeValue(WELLKNOWN_SYMBOLS.get(value)); }
-      else if (value.description === undefined) { this.buf[this.pos++] = T.SYMBOL_NO_DESC; }
-      else { this.buf[this.pos++] = T.SYMBOL; this.writeValue(value.description); }
-      return;
+    switch (typeof value) {
+      case "string": this._wStrDedup(value); return;
+      case "number": this._wNum(value); return;
+      case "boolean": this._grow(1); this.buf[this.pos++] = value ? T.TRUE : T.FALSE; return;
+      case "undefined": this._grow(1); this.buf[this.pos++] = T.UNDEFINED; return;
+      case "bigint": this._wBigInt(value); return;
+      case "symbol": this._wSymbol(value); return;
+      case "function":
+        if (this._strict) fail("E_UNSUPPORTED", "Functions cannot be serialized (strict mode)");
+        this._grow(1); this.buf[this.pos++] = this._allowFn ? T.FUNCTION_PLACEHOLDER : T.UNDEFINED; return;
     }
+    if (value === null) { this._grow(1); this.buf[this.pos++] = T.NULL; return; }
 
-    if (tp === "function") {
-      this._grow(1);
-      this.buf[this.pos++] = this._allowFn ? T.FUNCTION_PLACEHOLDER : T.UNDEFINED;
-      return;
+    // Object path. The registration rule must match the reader's slot rule exactly:
+    // every object *tag* gets a slot; REFERENCE / BUFFER_REF do not.
+    if (this._dedup) {
+      const rid = this.refs.get(value);
+      if (rid !== undefined) { this._grow(6); this.buf[this.pos++] = T.REFERENCE; this._wV(rid); return; }
     }
-
-    // ── Object path (single-pass circular + dedup detection) ──
-
-    // Check if already seen
-    const rid = this.refs.get(value);
-    if (rid !== undefined) {
-      this._grow(6);
-      // If it's in our current ancestor stack, it's circular; otherwise it's a duplicate
-      if (this._detectCircular && this.ancestors.has(value)) {
-        this.buf[this.pos++] = T.CIRCULAR_REF;
-      } else {
-        this.buf[this.pos++] = T.REFERENCE;
+    if (this._shareBufs) {
+      const c = value.constructor;
+      if (c === ArrayBuffer || (SAB_CTOR !== null && c === SAB_CTOR)) {
+        const bid = this.buffers.get(value);
+        if (bid !== undefined) { this._grow(6); this.buf[this.pos++] = T.BUFFER_REF; this._wV(bid); return; }
       }
-      this._wV(rid);
-      return;
     }
-    // First time seeing this object — register it
-    if (this._dedup || this._detectCircular) {
-      this.refs.set(value, this.refs.size);
+    if (this._dedup) this.refs.set(value, this.refs.size);
+    if (++this._depth > this._maxDepth) {
+      fail("E_DEPTH", `Nesting deeper than maxDepth (${this._maxDepth}): cyclic input in tree mode, or raise maxDepth`);
     }
-
-    // ArrayBuffer sharing
-    if (this._shareBufs && value.constructor === ArrayBuffer) {
-      const bid = this.buffers.get(value);
-      if (bid !== undefined) { this._grow(6); this.buf[this.pos++] = T.BUFFER_REF; this._wV(bid); return; }
-      this.buffers.set(value, this.buffers.size);
-    }
-
-    // Track ancestors for circular detection
-    if (this._detectCircular) this.ancestors.add(value);
     this._wObj(value);
-    if (this._detectCircular) this.ancestors.delete(value);
+    this._depth--;
+  }
+
+  _wSymbol(value) {
+    this._grow(1);
+    const key = Symbol.keyFor(value);
+    if (key !== undefined) { this.buf[this.pos++] = T.SYMBOL_GLOBAL; this._wStrDedup(key); return; }
+    const wk = WELLKNOWN_SYMBOLS.get(value);
+    if (wk !== undefined) { this.buf[this.pos++] = T.SYMBOL_WELLKNOWN; this._wStrDedup(wk); return; }
+    if (value.description === undefined) { this.buf[this.pos++] = T.SYMBOL_NO_DESC; return; }
+    this.buf[this.pos++] = T.SYMBOL; this._wStrDedup(value.description);
   }
 
   // ── Write: string with dedup ──────────────────────────────────────
@@ -476,12 +550,7 @@ class TurboSerial {
   _wStrDedup(value) {
     if (this._dedup && value.length > 3) {
       const sid = this.strings.get(value);
-      if (sid !== undefined) {
-        this._grow(6);
-        this.buf[this.pos++] = T.STRING_REF;
-        this._wV(sid);
-        return;
-      }
+      if (sid !== undefined) { this._grow(6); this.buf[this.pos++] = T.STRING_REF; this._wV(sid); return; }
       this.strings.set(value, this.strings.size);
     }
     this._wStr(value);
@@ -490,46 +559,35 @@ class TurboSerial {
   // ── Write: numbers ────────────────────────────────────────────────
 
   _wNum(v) {
-    // T2.3 — fast path for small non-negative ints (0..127). Covers IDs,
-    // array indices, ages, counts, percentages, day-of-month, port subsets,
-    // ASCII byte values — the bulk of integer-typed object fields.
-    //
-    // The guard does, in order:
-    //   * v >= 0       — rejects negatives, NaN (NaN compared to anything is false)
-    //   * v < 128      — rejects Infinity, large ints
-    //   * (v | 0) === v — rejects fractions; also true for -0 (which we filter)
-    //   * 1/v >= 0     — rejects -0 (1/-0 === -Infinity)
-    //
-    // For v=0 specifically: 1/0 = Infinity ≥ 0 → fast path. Good.
-    // For v=-0:             1/-0 = -Infinity, the !(1/v >= 0) test fires → slow path.
-    if (v >= 0 && v < 128 && (v | 0) === v && 1/v >= 0) {
+    // Fast path 0..127 (rejects NaN, negatives, fractions and -0; divides only for zero).
+    if (v >= 0 && v < 128 && (v | 0) === v && (v !== 0 || 1 / v > 0)) {
       this._grow(2);
       const p = this.pos;
-      this.buf[p] = T.INT8;
-      this.buf[p+1] = v;
-      this.pos = p + 2;
+      this.buf[p] = T.INT8; this.buf[p + 1] = v; this.pos = p + 2;
       return;
     }
-
     this._grow(10);
-
-    let p = this.pos;
-    if (v !== v) { this.buf[p] = T.NAN; this.pos = p+1; return; }
-    if (v === Infinity) { this.buf[p] = T.INFINITY; this.pos = p+1; return; }
-    if (v === -Infinity) { this.buf[p] = T.NEG_INFINITY; this.pos = p+1; return; }
-    if (v === 0 && (1/v) < 0) { this.buf[p] = T.NEG_ZERO; this.pos = p+1; return; }
+    const b = this.buf, dv = this.dv, p = this.pos;
+    if (v !== v) { b[p] = T.NAN; this.pos = p + 1; return; }
+    if (v === Infinity) { b[p] = T.INFINITY; this.pos = p + 1; return; }
+    if (v === -Infinity) { b[p] = T.NEG_INFINITY; this.pos = p + 1; return; }
+    if (v === 0) { b[p] = T.NEG_ZERO; this.pos = p + 1; return; }      // +0 took the fast path
     const iv = v | 0;
     if (v === iv) {
-      if (iv >= -0x80 && iv <= 0x7F) { this.buf[p] = T.INT8; this.buf[p+1] = iv & 0xFF; this.pos = p+2; }
-      else if (iv >= -0x8000 && iv <= 0x7FFF) { this.buf[p] = T.INT16; this.dv.setInt16(p+1, iv, true); this.pos = p+3; }
-      else { this.buf[p] = T.INT32; this.dv.setInt32(p+1, iv, true); this.pos = p+5; }
+      if (iv >= -0x80 && iv <= 0x7F) { b[p] = T.INT8; b[p + 1] = iv & 0xFF; this.pos = p + 2; }
+      else if (iv >= -0x8000 && iv <= 0x7FFF) { b[p] = T.INT16; dv.setInt16(p + 1, iv, true); this.pos = p + 3; }
+      else { b[p] = T.INT32; dv.setInt32(p + 1, iv, true); this.pos = p + 5; }
       return;
     }
-    const uv = v >>> 0;
-    if (v === uv) { this.buf[p] = T.UINT32; this.dv.setUint32(p+1, uv, true); this.pos = p+5; return; }
+    if (v === (v >>> 0)) { b[p] = T.UINT32; dv.setUint32(p + 1, v, true); this.pos = p + 5; return; }
     _f32[0] = v;
-    if (_f32[0] === v) { this.buf[p] = T.FLOAT32; this.dv.setFloat32(p+1, v, true); this.pos = p+5; }
-    else { this.buf[p] = T.FLOAT64; this.dv.setFloat64(p+1, v, true); this.pos = p+9; }
+    if (_f32[0] === v) { b[p] = T.FLOAT32; dv.setFloat32(p + 1, v, true); this.pos = p + 5; return; }
+    if (v >= -0x800000000000 && v < 0x800000000000 && Number.isInteger(v)) {
+      const hi = Math.floor(v / 4294967296);
+      b[p] = T.INT48; dv.setUint32(p + 1, v - hi * 4294967296, true); dv.setInt16(p + 5, hi, true); this.pos = p + 7;
+      return;
+    }
+    b[p] = T.FLOAT64; dv.setFloat64(p + 1, v, true); this.pos = p + 9;
   }
 
   // ── Write: bigint ─────────────────────────────────────────────────
@@ -541,193 +599,182 @@ class TurboSerial {
       this.buf[this.pos++] = neg ? T.BIGINT_NEG_SMALL : T.BIGINT_POS_SMALL;
       this.dv.setBigInt64(this.pos, v, true);
       this.pos += 8;
-    } else {
-      this.buf[this.pos++] = neg ? T.BIGINT_NEG_LARGE : T.BIGINT_POS_LARGE;
-      // Direct byte extraction via bitwise shifts — no intermediate string allocation
-      let temp = abs;
-      let byteCount = 0;
-      let t2 = abs;
-      while (t2 > 0n) { byteCount++; t2 >>= 8n; }
-      this._grow(byteCount + 5);
-      this._wV(byteCount);
-      // Write bytes in little-endian order (least significant first)
-      for (let i = 0; i < byteCount; i++) {
-        this.buf[this.pos++] = Number(temp & 0xFFn);
-        temp >>= 8n;
-      }
+      return;
     }
+    this.buf[this.pos++] = neg ? T.BIGINT_NEG_LARGE : T.BIGINT_POS_LARGE;
+    const byteCount = (abs.toString(16).length + 1) >> 1;   // one O(n) native pass
+    this._wV(byteCount);
+    this._grow(byteCount + 8);                              // +8: the tail chunk is written as a full u64
+    const start = this.pos, dv = this.dv;
+    let t = abs, p = start;
+    const chunks = (byteCount + 7) >> 3;
+    for (let i = 0; i < chunks; i++) { dv.setBigUint64(p, BigInt.asUintN(64, t), true); t >>= 64n; p += 8; }
+    this.pos = start + byteCount;
   }
 
   // ── Write: strings ────────────────────────────────────────────────
 
   _wStr(value) {
     const len = value.length;
-
     if (len === 0) { this._grow(1); this.buf[this.pos++] = T.STRING_EMPTY; return; }
 
-    // ── Data-URI base64 fast path ──
-    // If the string is `data:<mime>;base64,<payload>` and the payload is
-    // valid base64, store it as: [opcode][varint headerLen][header ASCII]
-    // [varint binLen][raw decoded bytes]. Saves ~25% on the payload.
-    if (len > 64 && value.charCodeAt(0) === 0x64 /* 'd' */ &&
-        value.charCodeAt(1) === 0x61 /* 'a' */ &&
-        value.charCodeAt(2) === 0x74 /* 't' */ &&
-        value.charCodeAt(3) === 0x61 /* 'a' */ &&
-        value.charCodeAt(4) === 0x3A /* ':' */) {
-      const markerIdx = value.indexOf(';base64,', 5);
-      if (markerIdx > 5) {
-        const payloadStart = markerIdx + 8; // length of ';base64,'
-        const headerEnd = payloadStart;     // header = "data:...;base64,"
-        const payloadLen = len - payloadStart;
-        if (payloadLen >= _DATA_URI_MIN_PAYLOAD) {
-          const binLen = _b64DecodedLen(value, payloadStart, len);
-          if (binLen > 0) {
-            // Layout: [opcode] [varint headerLen] [headerLen ASCII bytes]
-            //         [varint binLen] [binLen raw bytes]
-            this._grow(1 + 5 + headerEnd + 5 + binLen);
-            this.buf[this.pos++] = T.STRING_DATA_URI_B64;
-            this._wV(headerEnd);
-            // Header is guaranteed ASCII (data:<mime>;base64,)
-            let p = this.pos;
-            for (let i = 0; i < headerEnd; i++) this.buf[p + i] = value.charCodeAt(i);
-            this.pos = p + headerEnd;
-            this._wV(binLen);
-            const written = _b64DecodeInto(value, payloadStart, len, this.buf, this.pos);
-            this.pos += written;
-            return;
-          }
-        }
-      }
-    }
+    if (len > 64 && value.charCodeAt(0) === 0x64 && value.charCodeAt(1) === 0x61 &&
+        value.charCodeAt(2) === 0x74 && value.charCodeAt(3) === 0x61 && value.charCodeAt(4) === 0x3A &&
+        this._wDataUri(value, len)) return;
 
     if (len < 128) {
-      let ascii = 1;
-      for (let i = 0; i < len; i++) { if (value.charCodeAt(i) > 0x7F) { ascii = 0; break; } }
-      if (ascii) {
-        this._grow(len + 2);
-        let p = this.pos;
-        this.buf[p++] = len < 16 ? T.STRING_ASCII_TINY : T.STRING_ASCII_SHORT;
-        this.buf[p++] = len;
-        for (let i = 0; i < len; i++) this.buf[p + i] = value.charCodeAt(i);
-        this.pos = p + len;
+      // Optimistic single-pass ASCII copy straight into place.
+      this._grow(len + 2);
+      let b = this.buf;
+      const p = this.pos, d = p + 2;
+      let i = 0;
+      for (; i < len; i++) { const c = value.charCodeAt(i); if (c > 0x7F) break; b[d + i] = c; }
+      if (i === len) {
+        b[p] = len < 16 ? T.STRING_ASCII_TINY : T.STRING_ASCII_SHORT; b[p + 1] = len;
+        this.pos = d + len;
         return;
       }
-      // UTF-8 short path: max encoded length = len*3, always < 384, fits in 1-byte length
+      if (!_isWellFormed(value)) { this._wUtf16(value, len); return; }
       const maxBytes = len * 3;
       this._grow(maxBytes + 7);
-      // Reserve 2 bytes for header (type + 1-byte length), encode directly into buffer
-      const dataStart = this.pos + 2;
-      const result = this.enc.encodeInto(value, this.buf.subarray(dataStart, dataStart + maxBytes));
-      const bl = result.written;
-      let p = this.pos;
-      this.buf[p++] = bl < 16 ? T.STRING_UTF8_TINY : bl < 256 ? T.STRING_UTF8_SHORT : T.STRING_UTF8_LONG;
+      b = this.buf;
+      const bl = this.enc.encodeInto(value, b.subarray(d, d + maxBytes)).written;
       if (bl < 256) {
-        this.buf[p++] = bl;
-        // Data already at dataStart = original pos + 2, which is p now — perfect, no shift needed
-        this.pos = dataStart + bl;
-      } else {
-        // Rare: varint length > 1 byte for short string, shift data
-        this.pos = p; this._wV(bl); p = this.pos;
-        this.buf.copyWithin(p, dataStart, dataStart + bl);
-        this.pos = p + bl;
+        b[p] = bl < 16 ? T.STRING_UTF8_TINY : T.STRING_UTF8_SHORT; b[p + 1] = bl;
+        this.pos = d + bl;
+        return;
       }
+      // 256..383 bytes: tag + 2-byte varint; shift the data right by one.
+      b.copyWithin(d + 1, d, d + bl);
+      b[p] = T.STRING_UTF8_LONG;
+      this.pos = p + 1; this._wV(bl);
+      this.pos = d + 1 + bl;
       return;
     }
 
-    // Long string path: use encodeInto with worst-case allocation
-    const maxBytes = len * 3;
-    this._grow(maxBytes + 7);
-    // Reserve max header space (6 bytes: 1 type + 5 varint), encode after that
-    const maxHeaderSize = 6;
-    const dataStart = this.pos + maxHeaderSize;
-    const result = this.enc.encodeInto(value, this.buf.subarray(dataStart, dataStart + maxBytes));
-    const bl = result.written;
+    // Long path. Reserve len+8 (ASCII is the common case) and extend only if needed —
+    // no 3x reservation and no whole-string memmove for strings >= 1024 chars.
+    if (!_isWellFormed(value)) { this._wUtf16(value, len); return; }
+    this._grow(len + 8);
+    const p = this.pos, d = p + 6;
+    const r = this.enc.encodeInto(value, this.buf.subarray(d));
+    let bl = r.written;
+    if (r.read < len) {
+      this.pos = d + bl;                       // _grow only preserves [0, pos): protect what is encoded so far
+      this._grow((len - r.read) * 3);
+      this.pos = p;
+      bl += this.enc.encodeInto(value.slice(r.read), this.buf.subarray(d + bl)).written;
+    }
+    const b = this.buf, ascii = bl === len;
+    if (len >= 1024) {
+      b[p] = ascii ? T.STRING_ASCII_LONG : T.STRING_UTF8_LONG;
+      _patchV(b, p + 1, bl, 5);            // fixed 6-byte header, data already in place
+      this.pos = d + bl;
+      return;
+    }
+    let hp = p;
+    if (bl < 256) { b[hp++] = ascii ? T.STRING_ASCII_SHORT : T.STRING_UTF8_SHORT; b[hp++] = bl; }
+    else { b[hp++] = ascii ? T.STRING_ASCII_LONG : T.STRING_UTF8_LONG; this.pos = hp; this._wV(bl); hp = this.pos; }
+    b.copyWithin(hp, d, d + bl);
+    this.pos = hp + bl;
+  }
+
+  // UTF-16LE for strings that contain lone surrogates (UTF-8 cannot represent them).
+  _wUtf16(value, len) {
+    this._grow(6 + len * 2);
+    this.buf[this.pos++] = T.STRING_UTF16;
+    this._wV(len);
+    const b = this.buf;
     let p = this.pos;
-    if (bl === len) {
-      // Pure ASCII detected by matching lengths
-      this.buf[p++] = len < 256 ? T.STRING_ASCII_SHORT : T.STRING_ASCII_LONG;
-      if (len < 256) { this.buf[p++] = len; } else { this.pos = p; this._wV(len); p = this.pos; }
-    } else {
-      this.buf[p++] = bl < 256 ? T.STRING_UTF8_SHORT : T.STRING_UTF8_LONG;
-      if (bl < 256) { this.buf[p++] = bl; } else { this.pos = p; this._wV(bl); p = this.pos; }
-    }
-    // Shift encoded data from dataStart to right after header at p
-    if (p !== dataStart) {
-      this.buf.copyWithin(p, dataStart, dataStart + bl);
-    }
-    this.pos = p + bl;
+    for (let i = 0; i < len; i++) { const c = value.charCodeAt(i); b[p++] = c & 0xFF; b[p++] = c >>> 8; }
+    this.pos = p;
+  }
+
+  // data:<mime>;base64,<payload> -> [tag][varint headerLen][header ASCII][varint binLen][bytes]
+  _wDataUri(value, len) {
+    const m = value.indexOf(";base64,", 5);
+    if (m <= 5) return false;
+    const ps = m + 8;
+    if (len - ps < _DATA_URI_MIN_PAYLOAD) return false;
+    for (let i = 5; i < m; i++) if (value.charCodeAt(i) > 0x7F) return false;   // header must be ASCII
+    const bin = _b64DecodedLen(value, ps, len);
+    if (bin < 0) return false;
+    this._grow(12 + ps + bin);
+    this.buf[this.pos++] = T.STRING_DATA_URI_B64;
+    this._wV(ps);
+    const b = this.buf;
+    let p = this.pos;
+    for (let i = 0; i < ps; i++) b[p + i] = value.charCodeAt(i);
+    this.pos = p + ps;
+    this._wV(bin);
+    this.pos += _b64DecodeInto(value, ps, len, this.buf, this.pos);
+    return true;
   }
 
   // ── Write: objects (dispatch) ─────────────────────────────────────
 
   _wObj(value) {
-
     if (Array.isArray(value)) { this._wArr(value); return; }
-
     const ctor = value.constructor;
-
-    // ── Fast path: plain object literal ──
-    // {a:1, b:2} → ctor === Object. This is the overwhelmingly common
-    // case for JSON-like data. Skip CTOR_MAP/error/Blob checks AND skip
-    // the full _wPlainObj protocol scans when the object is "trivial":
-    // no symbols, no functions (when allowFunction is off), and either
-    // descriptor preservation is off OR opted out via assumePlainObjects.
     if (ctor === Object) {
-      // Fast path is taken when:
-      //   * allowFunction is false (no method-scan needed)
-      //   * EITHER preservePropertyDescriptors is false
-      //     OR assumePlainObjects is true (caller opts into trust)
-      // Otherwise fall through to the conservative _wPlainObj.
-      if (!this._allowFn && (!this._preserveDescs || this._assumePlain)) {
-        this._wFastPlainObj(value);
-        return;
-      }
-      // Slow path still beats the dispatcher chain — go straight to _wPlainObj
-      this._wPlainObj(value);
+      if (!this._allowFn && !(this._preserveDescs && !this._assumePlain)) this._wFastPlainObj(value);
+      else this._wPlainObj(value);
       return;
     }
-
-    const mapped = CTOR_MAP.get(ctor);
-    if (mapped !== undefined) {
-      if (mapped === T.DATE) {
-        this._grow(9); const t = value.getTime();
-        if (t !== t) { this.buf[this.pos++] = T.DATE_INVALID; } else { this.buf[this.pos++] = T.DATE; this.dv.setFloat64(this.pos, t, true); this.pos += 8; }
-        return;
+    let t = CTOR_MAP.get(ctor);
+    const exact = t !== undefined;
+    if (!exact) t = _classify(value);
+    // `constructor` is ordinary data (spoofable by a key or an unusual prototype), so every
+    // type-specific writer is gated on a brand check of the internal slot before it commits.
+    if (t !== undefined) {
+      const g = t & 0xF0;
+      if (g === 0x60) {
+        if (ArrayBuffer.isView(value)) { this._wTypedArr(value, t); return; }
+      } else if (g === 0xA0) {
+        if (_isErrorObject(value)) { this._wError(value, t, !exact); return; }
+      } else if (t === T.DATE) {
+        const time = _dateValue(value);
+        if (time !== undefined) {
+          this._grow(9);
+          if (time !== time) { this.buf[this.pos++] = T.DATE_INVALID; }
+          else { this.buf[this.pos++] = T.DATE; this.dv.setFloat64(this.pos, time, true); this.pos += 8; }
+          return;
+        }
+      } else if (t === T.REGEXP) {
+        let src, flags;
+        try { src = value.source; flags = value.flags; } catch (e) { src = undefined; }
+        if (typeof src === "string" && typeof flags === "string") {
+          this._grow(1); this.buf[this.pos++] = T.REGEXP;
+          this._wStrDedup(src); this._wStrDedup(flags);
+          return;
+        }
+      } else if (t === T.MAP) {
+        if (_isMap(value)) {
+          this._grow(1); this.buf[this.pos++] = T.MAP; this._wV(value.size);
+          for (const [k, v] of value) { this.writeValue(k); this.writeValue(v); }
+          return;
+        }
+      } else if (t === T.SET) {
+        if (_isSet(value)) {
+          this._grow(1); this.buf[this.pos++] = T.SET; this._wV(value.size);
+          for (const item of value) this.writeValue(item);
+          return;
+        }
+      } else if (t === T.ARRAYBUFFER || t === T.SHAREDARRAYBUFFER) {
+        const n = _bufferLength(value, t);
+        if (n !== undefined) {
+          this._grow(1); this.buf[this.pos++] = t; this._wV(n);
+          this._grow(n);
+          this.buf.set(new Uint8Array(value), this.pos);
+          this.pos += n;
+          if (this._shareBufs) this.buffers.set(value, this.buffers.size);
+          return;
+        }
       }
-      if (mapped === T.REGEXP) { this._grow(1); this.buf[this.pos++] = T.REGEXP; this.writeValue(value.source); this.writeValue(value.flags); return; }
-      if (mapped === T.MAP) { this._grow(6); this.buf[this.pos++] = T.MAP; this._wV(value.size); for (const [k,v] of value) { this.writeValue(k); this.writeValue(v); } return; }
-      if (mapped === T.SET) { this._grow(6); this.buf[this.pos++] = T.SET; this._wV(value.size); for (const item of value) this.writeValue(item); return; }
-      if (mapped === T.ARRAYBUFFER || mapped === T.SHAREDARRAYBUFFER) {
-        this._grow(6); this.buf[this.pos++] = mapped;
-        const bytes = new Uint8Array(value);
-        this._wV(bytes.length);
-        this._grow(bytes.length);
-        this.buf.set(bytes, this.pos);
-        this.pos += bytes.length;
-        return;
-      }
-      if ((mapped & 0xF0) === 0x60) { this._wTypedArr(value, mapped); return; }
     }
-
-    if (value.constructor === Error || (value.constructor && ERR_NAMES.has(value.constructor.name))) {
-      this._grow(2);
-      const et = ERR_NAMES.get(value.constructor.name) || T.CUSTOM_ERROR;
-      this.buf[this.pos++] = et;
-      this.writeValue(value.message || "");
-      this.writeValue(value.stack || "");
-      if (et === T.AGGREGATE_ERROR && value.errors) {
-        this._wV(value.errors.length);
-        for (const e of value.errors) this.writeValue(e);
-      }
-      return;
+    if (typeof Blob !== "undefined" && value instanceof Blob) {
+      fail("E_UNSUPPORTED", "Blob/File cannot be serialized synchronously; serialize `await blob.arrayBuffer()` instead");
     }
-
-    if (typeof Blob !== 'undefined' && (value.constructor === Blob || value.constructor === (typeof File !== 'undefined' ? File : null))) {
-      this._grow(12); this.buf[this.pos++] = (typeof File !== 'undefined' && value.constructor === File) ? T.FILE : T.BLOB;
-      this._wV(0); this._wV(0);
-      return;
-    }
-
     this._wPlainObj(value);
   }
 
@@ -736,418 +783,504 @@ class TurboSerial {
   _wArr(arr) {
     const len = arr.length;
     if (len === 0) { this._grow(1); this.buf[this.pos++] = T.ARRAY_EMPTY; return; }
-    // Opt 7: Fast sparse detection via key-count heuristic (avoids `in` operator in loop)
-    const isSparse = Object.keys(arr).length !== len;
-    if (isSparse) {
-      this._grow(12); this.buf[this.pos++] = T.ARRAY_SPARSE; this._wV(len);
-      const entries = [];
-      for (let i = 0; i < len; i++) { if (i in arr) entries.push(i); }
-      this._wV(entries.length);
-      for (const idx of entries) { this._wV(idx); this.writeValue(arr[idx]); }
-      return;
+    // Holes read as undefined, so only arrays containing undefined can be sparse.
+    if (arr.includes(undefined)) {
+      for (let i = 0; i < len; i++) {
+        if (arr[i] === undefined && !(i in arr)) { this._wSparseArr(arr, len); return; }
+      }
     }
-    // Opt 6: Single-pass packed detect + write
-    if (this._simd && len >= 8 && typeof arr[0] === "number") {
-      if (this._wPackedArr(arr, len)) return;
-    }
-    this._grow(6); this.buf[this.pos++] = T.ARRAY_DENSE; this._wV(len);
+    if (this._pack && len >= 8 && typeof arr[0] === "number" && this._wPackedArr(arr, len)) return;
+    this._grow(1); this.buf[this.pos++] = T.ARRAY_DENSE; this._wV(len);
     for (let i = 0; i < len; i++) this.writeValue(arr[i]);
   }
 
-  // Opt 6: Merged detect + write in a single pass — returns true if packed
+  _wSparseArr(arr, len) {
+    // Object.keys on a sparse array is proportional to the entries present, not to length.
+    const keys = Object.keys(arr), idx = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i], n = +k;
+      if (n >= 0 && n < len && Number.isInteger(n) && String(n) === k) idx.push(n);
+    }
+    idx.sort((a, b) => a - b);
+    this._grow(1); this.buf[this.pos++] = T.ARRAY_SPARSE; this._wV(len); this._wV(idx.length);
+    for (let i = 0; i < idx.length; i++) { this._wV(idx[i]); this.writeValue(arr[idx[i]]); }
+  }
+
+  // Single scan; returns false (nothing written) if any element is not a number.
   _wPackedArr(arr, len) {
-    let allInt = 1, min = arr[0], max = arr[0], canF32 = 1;
+    let allInt = true, canF32 = true, min = 0, max = 0;
     for (let i = 0; i < len; i++) {
       const v = arr[i];
       if (typeof v !== "number") return false;
-      if (v !== (v | 0)) allInt = 0;
-      if (v < min) min = v; if (v > max) max = v;
-      if (canF32) { _f32[0] = v; if (_f32[0] !== v) canF32 = 0; }
+      if (allInt) {
+        if (v !== (v | 0) || (v === 0 && 1 / v < 0)) allInt = false;
+        else if (v < min) min = v;
+        else if (v > max) max = v;
+      }
+      if (canF32) { _f32[0] = v; if (_f32[0] !== v) canF32 = false; }
     }
     let type;
-    if (allInt) {
-      const am = Math.max(Math.abs(min), Math.abs(max));
-      if (am <= 0x7F) type = T.ARRAY_PACKED_I8;
-      else if (am <= 0x7FFF) type = T.ARRAY_PACKED_I16;
-      else type = T.ARRAY_PACKED_I32;
-    } else {
-      type = canF32 ? T.ARRAY_PACKED_F32 : T.ARRAY_PACKED_F64;
-    }
-    // Write header + data in one shot
-    const es = BPE[type] || 1;
-    this._grow(6 + len * es);
+    if (allInt) type = (min >= -0x80 && max <= 0x7F) ? T.ARRAY_PACKED_I8 : (min >= -0x8000 && max <= 0x7FFF) ? T.ARRAY_PACKED_I16 : T.ARRAY_PACKED_I32;
+    else type = canF32 ? T.ARRAY_PACKED_F32 : T.ARRAY_PACKED_F64;
+    const es = BPE[type], tb = len * es;
+    this._grow(6 + tb);
     this.buf[this.pos++] = type;
     this._wV(len);
-    let p = this.pos;
+    const b = this.buf, dv = this.dv, p = this.pos;
+    // Per-element DataView writes are inlined by V8 and beat a typed-array bulk copy at every size.
     switch (type) {
-      case T.ARRAY_PACKED_I8:  for (let i = 0; i < len; i++) this.buf[p++] = arr[i] & 0xFF; break;
-      case T.ARRAY_PACKED_I16: for (let i = 0; i < len; i++) { this.dv.setInt16(p, arr[i], true); p += 2; } break;
-      case T.ARRAY_PACKED_I32: for (let i = 0; i < len; i++) { this.dv.setInt32(p, arr[i], true); p += 4; } break;
-      case T.ARRAY_PACKED_F32: for (let i = 0; i < len; i++) { this.dv.setFloat32(p, arr[i], true); p += 4; } break;
-      case T.ARRAY_PACKED_F64: for (let i = 0; i < len; i++) { this.dv.setFloat64(p, arr[i], true); p += 8; } break;
+      case T.ARRAY_PACKED_I8:  for (let i = 0; i < len; i++) b[p + i] = arr[i]; break;
+      case T.ARRAY_PACKED_I16: for (let i = 0; i < len; i++) dv.setInt16(p + 2 * i, arr[i], true); break;
+      case T.ARRAY_PACKED_I32: for (let i = 0; i < len; i++) dv.setInt32(p + 4 * i, arr[i], true); break;
+      case T.ARRAY_PACKED_F32: for (let i = 0; i < len; i++) dv.setFloat32(p + 4 * i, arr[i], true); break;
+      case T.ARRAY_PACKED_F64: for (let i = 0; i < len; i++) dv.setFloat64(p + 8 * i, arr[i], true); break;
     }
-    this.pos = p;
+    this.pos = p + tb;
     return true;
   }
 
-  // ── Write: typed arrays ───────────────────────────────────────────
-
+  // ── Write: typed arrays / DataView ────────────────────────────────
+  // [tag][flag][varint byteOffset][varint length][bytes]     flag 0: whole buffer, registered
+  // [tag][1][varint bufId][varint byteOffset][varint length]  flag 1: view over an already-emitted buffer
+  //                                                          flag 2: a slice; not registered (independent copy on read)
   _wTypedArr(arr, type) {
-    this._grow(12);
-    this.buf[this.pos++] = type;
+    const isDV = type === T.DATAVIEW;
+    const tb = arr.byteLength, len = isDV ? tb : arr.length;
     const buffer = arr.buffer;
+    this._grow(2);
+    this.buf[this.pos++] = type;
     if (this._shareBufs) {
       const bid = this.buffers.get(buffer);
       if (bid !== undefined) {
-        this.buf[this.pos++] = 1; // shared flag
-        this._wV(bid); this._wV(arr.byteOffset); this._wV(arr.length);
+        this.buf[this.pos++] = 1;
+        this._wV(bid); this._wV(arr.byteOffset); this._wV(len);
         return;
       }
-      this.buffers.set(buffer, this.buffers.size);
-    }
-    this.buf[this.pos++] = 0; // not shared
-    this._wV(arr.byteOffset); this._wV(arr.length);
-    const es = BPE[type] || 1;
-    if (type === T.BIGINT64ARRAY || type === T.BIGUINT64ARRAY) {
-      this._grow(arr.length * 8);
-      for (let i = 0; i < arr.length; i++) { this.dv.setBigInt64(this.pos, arr[i], true); this.pos += 8; }
+      if (arr.byteOffset === 0 && tb === buffer.byteLength) { this.buffers.set(buffer, this.buffers.size); this.buf[this.pos++] = 0; }
+      else this.buf[this.pos++] = 2;
     } else {
-      const tb = arr.length * es;
-      this._grow(tb);
-      const src = new Uint8Array(buffer, arr.byteOffset, tb);
-      this.buf.set(src, this.pos);
-      this.pos += tb;
+      this.buf[this.pos++] = 2;
     }
+    this._wV(arr.byteOffset); this._wV(len);
+    this._grow(tb);
+    const es = BPE[type];
+    if (LE || es === 1 || isDV) {
+      this.buf.set(new Uint8Array(buffer, arr.byteOffset, tb), this.pos);
+    } else {
+      const dv = this.dv, p = this.pos;
+      switch (type) {
+        case T.UINT16ARRAY: case T.INT16ARRAY: for (let i = 0; i < len; i++) dv.setUint16(p + 2 * i, arr[i], true); break;
+        case T.UINT32ARRAY: case T.INT32ARRAY: for (let i = 0; i < len; i++) dv.setUint32(p + 4 * i, arr[i], true); break;
+        case T.FLOAT32ARRAY: for (let i = 0; i < len; i++) dv.setFloat32(p + 4 * i, arr[i], true); break;
+        case T.FLOAT64ARRAY: for (let i = 0; i < len; i++) dv.setFloat64(p + 8 * i, arr[i], true); break;
+        case T.BIGINT64ARRAY: case T.BIGUINT64ARRAY: for (let i = 0; i < len; i++) dv.setBigUint64(p + 8 * i, BigInt.asUintN(64, arr[i]), true); break;
+      }
+    }
+    this.pos += tb;
+  }
+
+  // ── Write: errors (v8 layout) ─────────────────────────────────────
+  // [tag]                      built-in class, or
+  // [CUSTOM_ERROR][baseTag][name]
+  // [message][stack]
+  // AggregateError: [varint n][errors...]
+  // [flags: bit0 = has cause][cause?]
+  // [varint propCount][key, value]*   own enumerable props except message/stack/cause
+  _wError(value, base, custom) {
+    this._grow(2);
+    if (custom) { this.buf[this.pos++] = T.CUSTOM_ERROR; this.buf[this.pos++] = base; this._wStrDedup(String(value.name)); }
+    else { this.buf[this.pos++] = base; }
+    const msg = value.message, stack = value.stack;
+    this._wStrDedup(typeof msg === "string" ? msg : msg === undefined ? "" : String(msg));
+    this._wStrDedup(typeof stack === "string" ? stack : "");
+    if (base === T.AGGREGATE_ERROR) {
+      const errs = Array.isArray(value.errors) ? value.errors : [];
+      this._wV(errs.length);
+      for (let i = 0; i < errs.length; i++) this.writeValue(errs[i]);
+    }
+    const hasCause = "cause" in value;
+    this._grow(1); this.buf[this.pos++] = hasCause ? 1 : 0;
+    if (hasCause) this.writeValue(value.cause);
+    const keys = Object.keys(value).filter((k) => k !== "message" && k !== "stack" && k !== "cause");
+    this._wProps(value, keys);
   }
 
   // ── Write: plain objects ──────────────────────────────────────────
 
-  _wPlainObj(obj) {
-    const proto = Object.getPrototypeOf(obj);
-    const isPlain = (obj.constructor === Object) || (proto === Object.prototype) || (proto === null);
-    const keys = Object.keys(obj);
-
-    if (keys.length === 0 && isPlain) { this._grow(1); this.buf[this.pos++] = T.OBJECT_EMPTY; return; }
-
-    // Classify object type
-    if (!isPlain) {
-      this._wConstructorObj(obj, keys);
-      return;
-    }
-
-    if (this._preserveDescs) {
-      // Check for complex descriptors
-      const allKeys = [...Object.getOwnPropertyNames(obj), ...Object.getOwnPropertySymbols(obj)];
-      let hasComplex = false;
-      for (const k of allKeys) {
-        const d = Object.getOwnPropertyDescriptor(obj, k);
-        if (d.get || d.set || !d.enumerable || !d.writable || !d.configurable) { hasComplex = true; break; }
+  // Writes [varint count][key value]* for the given string keys, skipping function
+  // values unless allowFunction. The count is patched in place if anything was skipped.
+  _wProps(obj, keys) {
+    const n = keys.length;
+    const cp = this.pos;
+    this._wV(n);
+    const cw = this.pos - cp;
+    let written = 0;
+    for (let i = 0; i < n; i++) {
+      const k = keys[i], v = obj[k];
+      if (typeof v === "function" && !this._allowFn) {
+        if (this._strict) fail("E_UNSUPPORTED", `Property "${k}" is a function (strict mode)`);
+        continue;
       }
-      if (hasComplex) { this._wDescriptorObj(obj, allKeys); return; }
-    }
-
-    // Check for methods
-    let hasMethods = false;
-    if (this._allowFn) {
-      for (let i = 0; i < keys.length; i++) {
-        if (typeof obj[keys[i]] === "function") { hasMethods = true; break; }
-      }
-    }
-    if (hasMethods) { this._wMethodObj(obj, keys); return; }
-
-    // Simple object
-    this._grow(6);
-    this.buf[this.pos++] = T.OBJECT_LITERAL;
-    if (this._sortKeys) keys.sort();
-    // Count non-function keys
-    let count = keys.length;
-    if (!this._serializeFn) {
-      count = 0;
-      for (let i = 0; i < keys.length; i++) { if (typeof obj[keys[i]] !== "function") count++; }
-    }
-    this._wV(count);
-    for (let i = 0; i < keys.length; i++) {
-      const v = obj[keys[i]];
-      if (!this._serializeFn && typeof v === "function") continue;
-      this.writeValue(keys[i]);
+      this._wStrDedup(k);
       this.writeValue(v);
+      written++;
     }
+    if (written !== n) _patchV(this.buf, cp, written, cw);
   }
 
-  // ── Fast plain-object writer ──
-  // Caller (_wObj) has already proven:
-  //   * obj.constructor === Object
-  //   * options.allowFunction is false (so no method/function handling)
-  //   * descriptor preservation is disabled or opted-out
-  // Skips: getPrototypeOf, isPlain check, descriptor scan, methods scan,
-  //        function-filtering count loop, sortKeys (which can be added if needed).
-  // Result: one Object.keys() + one tight write loop.
   _wFastPlainObj(obj) {
     const keys = Object.keys(obj);
-    const n = keys.length;
-    if (n === 0) { this._grow(1); this.buf[this.pos++] = T.OBJECT_EMPTY; return; }
-    this._grow(6);
-    this.buf[this.pos++] = T.OBJECT_LITERAL;
+    if (keys.length === 0) { this._grow(1); this.buf[this.pos++] = T.OBJECT_EMPTY; return; }
     if (this._sortKeys) keys.sort();
-    this._wV(n);
-    for (let i = 0; i < n; i++) {
-      const k = keys[i];
-      this.writeValue(k);
-      this.writeValue(obj[k]);
-    }
+    this._grow(1); this.buf[this.pos++] = T.OBJECT_LITERAL;
+    this._wProps(obj, keys);
   }
 
-  _wDescriptorObj(obj, allKeys) {
-    this._grow(6);
-    this.buf[this.pos++] = T.OBJECT_WITH_DESCRIPTORS;
-    const serializeFn = this._serializeFn;
-    const serializable = allKeys.filter(k => {
-      try {
-        const d = Object.getOwnPropertyDescriptor(obj, k);
-        return d && (serializeFn || (!d.get && !d.set && typeof d.value !== "function"));
-      } catch(e) { return false; }
-    });
-    this._wV(serializable.length);
-    for (const key of serializable) {
-      this.writeValue(key);
-      const d = Object.getOwnPropertyDescriptor(obj, key);
-      let flags = 0;
-      if (d.enumerable) flags |= 1; if (d.writable) flags |= 2; if (d.configurable) flags |= 4;
-      if (d.get) flags |= 8; if (d.set) flags |= 16;
-      this._grow(1); this.buf[this.pos++] = flags;
-      if (d.get || d.set) { if (d.get) this.writeValue(d.get); if (d.set) this.writeValue(d.set); }
-      else this.writeValue(d.value);
+  _wPlainObj(obj) {
+    const proto = Object.getPrototypeOf(obj), ctor = obj.constructor;
+    const isPlain = ctor === Object || proto === Object.prototype || proto === null ||
+      (Object.getPrototypeOf(proto) === null && typeof ctor === "function" && ctor.name === "Object");  // cross-realm
+    if (!isPlain) {
+      if (this._strict) fail("E_UNSUPPORTED", `Cannot serialize an instance of ${(typeof ctor === "function" && ctor.name) || "an unknown class"} (strict mode)`);
+      this._wConstructorObj(obj);
+      return;
     }
-  }
-
-  _wMethodObj(obj, keys) {
-    this._grow(6);
-    this.buf[this.pos++] = T.OBJECT_WITH_METHODS;
-    const entries = [];
-    for (const k of keys) {
-      try {
-        const v = obj[k];
-        entries.push([k, v, typeof v === "function"]);
-      } catch(e) {}
-    }
-    this._wV(entries.length);
-    const serializeFn = this._serializeFn;
-    for (const [k, v, isFunc] of entries) {
-      this.writeValue(k);
-      this._grow(1); this.buf[this.pos++] = isFunc ? 1 : 0;
-      if (isFunc && serializeFn) {
-        this.writeValue(v.toString());
-        this.writeValue(v.name || "");
-      } else if (!isFunc) {
-        this.writeValue(v);
-      } else {
-        this._grow(1); this.buf[this.pos++] = T.FUNCTION_PLACEHOLDER;
+    if (this._preserveDescs && !this._assumePlain) {
+      const names = Object.getOwnPropertyNames(obj), syms = Object.getOwnPropertySymbols(obj);
+      let complex = syms.length > 0;
+      if (!complex) {
+        for (let i = 0; i < names.length; i++) {
+          const d = Object.getOwnPropertyDescriptor(obj, names[i]);
+          if (d.get || d.set || !d.enumerable || !d.writable || !d.configurable) { complex = true; break; }
+        }
       }
+      if (complex) { this._wDescriptorObj(obj, syms.length ? names.concat(syms) : names); return; }
     }
+    this._wFastPlainObj(obj);
   }
 
-  _wConstructorObj(obj, keys) {
-    this._grow(6);
-    this.buf[this.pos++] = T.OBJECT_CONSTRUCTOR;
-    this.writeValue(obj.constructor?.name || "");
-    const sk = this._serializeFn
-      ? keys
-      : keys.filter(k => { try { return typeof obj[k] !== "function"; } catch(e) { return false; } });
-    this._wV(sk.length);
-    for (const k of sk) { this.writeValue(k); this.writeValue(obj[k]); }
+  // [tag][varint count]([key][flags][value])*   flags: 1 enumerable, 2 writable, 4 configurable
+  _wDescriptorObj(obj, allKeys) {
+    this._grow(1); this.buf[this.pos++] = T.OBJECT_WITH_DESCRIPTORS;
+    const cp = this.pos;
+    this._wV(allKeys.length);
+    const cw = this.pos - cp;
+    let written = 0;
+    for (let i = 0; i < allKeys.length; i++) {
+      const k = allKeys[i];
+      const d = Object.getOwnPropertyDescriptor(obj, k);
+      if (!d) continue;
+      if (d.get || d.set) {
+        if (this._strict) fail("E_UNSUPPORTED", `Property ${String(k)} is an accessor (strict mode)`);
+        continue;
+      }
+      if (typeof d.value === "function" && !this._allowFn) {
+        if (this._strict) fail("E_UNSUPPORTED", `Property ${String(k)} is a function (strict mode)`);
+        continue;
+      }
+      this.writeValue(k);
+      this._grow(1);
+      this.buf[this.pos++] = (d.enumerable ? 1 : 0) | (d.writable ? 2 : 0) | (d.configurable ? 4 : 0);
+      this.writeValue(d.value);
+      written++;
+    }
+    if (written !== allKeys.length) _patchV(this.buf, cp, written, cw);
+  }
+
+  // Class instances: [tag][ctor name][varint count][key value]*. Read back as a plain
+  // object carrying the name under ctorSymbol; restoring the prototype is the caller's job.
+  _wConstructorObj(obj) {
+    this._grow(1); this.buf[this.pos++] = T.OBJECT_CONSTRUCTOR;
+    const ctor = obj.constructor;
+    this._wStrDedup(typeof ctor === "function" && typeof ctor.name === "string" ? ctor.name : "");
+    const keys = Object.keys(obj);
+    if (this._sortKeys) keys.sort();
+    this._wProps(obj, keys);
   }
 
   // ══════════════════════════════════════════════════════════════════
   // ── DESERIALIZATION ───────────────────────────────────────────────
   // ══════════════════════════════════════════════════════════════════
 
-  // ─────────────────────────────────────────────────────────────────
-  // CRITICAL FIX (v0.3.1): All read-path methods must read from
-  // this.buffer (the deserialization input), NOT this.buf (the
-  // serialization scratch buffer). Previously, readValue(), _rV(),
-  // _rStr(), _rFill(), and fillObject() read type/length bytes from
-  // this.buf — which is either zeroed (cold start) or holds stale
-  // data from a prior serialize() call. This caused:
-  //   • null returns on cold start (0x00 = T.NULL)
-  //   • corrupt/partial objects when stale bytes misalign the parser
-  // ─────────────────────────────────────────────────────────────────
-
-  // Opt 10: Pre-alloc aware push helpers
-  _pushRef(val) {
-    if (this._drIdx >= 0) { this.deserializeRefs[this._drIdx++] = val; }
-    else { this.deserializeRefs.push(val); }
-  }
-  _pushStr(val) {
-    if (this._dsIdx >= 0) { this.deserializeStrings[this._dsIdx++] = val; }
-    else { this.deserializeStrings.push(val); }
-  }
-  _pushBuf(val) {
-    if (this._dbIdx >= 0) { this.deserializeBuffers[this._dbIdx++] = val; }
-    else { this.deserializeBuffers.push(val); }
-  }
+  _need(n) { if (this.pos + n > this.end) fail("E_TRUNCATED", `Unexpected end of data at offset ${this.pos}`); }
+  _corrupt(what) { fail("E_CORRUPT", `${what} at offset ${this.pos}`); }
+  _enter() { if (++this._depth > this._maxDepth) fail("E_DEPTH", `Nesting deeper than maxDepth (${this._maxDepth})`); }
 
   readValue() {
-    const type = this.buffer[this.pos++]; // FIX: was this.buf
-
-    // References
-    if (type === T.REFERENCE || type === T.CIRCULAR_REF) return this.deserializeRefs[this._rV()];
-    if (type === T.STRING_REF) return this.deserializeStrings[this._rV()];
-    if (type === T.BUFFER_REF) return this.deserializeBuffers[this._rV()];
-
-    const g = type & GM;
-
-    // Primitives
-    if (g === 0x00) { return type === 0x00 ? null : type === 0x01 ? undefined : type === 0x03; }
-    // Numbers
-    if (g === 0x10) return this._rNum(type);
-    // BigInt
-    if (g === 0x20) return this._rBigInt(type);
-    // String
-    if (g === 0x30) return this._rStr(type);
-
-    // Array / Object / Collection — register BEFORE filling
-    if (g === 0x40 || g === 0x50 || g === 0x80) {
-      let val;
-      if (g === 0x40) val = [];
-      else if (g === 0x80) val = type === T.MAP ? new Map() : new Set();
-      else val = {};
-      this._pushRef(val);
-      this._rFill(val, type, g);
-      return val;
+    if (this.pos >= this.end) fail("E_TRUNCATED", `Unexpected end of data at offset ${this.pos}`);
+    const type = this.buffer[this.pos++];
+    switch (type & 0xF0) {
+      case 0x00:
+        if (type === T.NULL) return null;
+        if (type === T.UNDEFINED) return undefined;
+        if (type === T.FALSE) return false;
+        if (type === T.TRUE) return true;
+        break;
+      case 0x10: return this._rNum(type);
+      case 0x20: return this._rBigInt(type);
+      case 0x30: {
+        if (type !== T.STRING_REF) return this._rStr(type);
+        const id = this._rV();
+        if (id >= this._si) this._corrupt(`Bad string reference #${id}`);
+        return this._strs[id];
+      }
+      case 0x40: {
+        const slot = this._ri++;
+        if (type >= T.ARRAY_PACKED_I8 && type <= T.ARRAY_PACKED_F64) {   // no children: decode, then register
+          const packed = this._rPacked(type);
+          this._refs[slot] = packed;
+          return packed;
+        }
+        const arr = [];
+        this._refs[slot] = arr;              // register BEFORE filling: cycles resolve
+        this._enter(); this._rFillArr(arr, type); this._depth--;
+        return arr;
+      }
+      case 0x50: {
+        const slot = this._ri++;
+        const obj = {};
+        this._refs[slot] = obj;
+        this._enter(); this._rFillObj(obj, type); this._depth--;
+        return obj;
+      }
+      case 0x60: {
+        const slot = this._ri++;
+        const v = this._rTypedArr(type);
+        this._refs[slot] = v;
+        return v;
+      }
+      case 0x70: {
+        if (type === T.BUFFER_REF) {
+          const id = this._rV();
+          if (id >= this._bi) this._corrupt(`Bad buffer reference #${id}`);
+          return this._bufs[id];
+        }
+        if (type !== T.ARRAYBUFFER && type !== T.SHAREDARRAYBUFFER) break;
+        const slot = this._ri++;
+        const v = this._rArrayBuf(type);
+        this._refs[slot] = v;
+        this._bufs[this._bi++] = v;
+        return v;
+      }
+      case 0x80: {
+        if (type !== T.MAP && type !== T.SET) break;
+        const slot = this._ri++;
+        const col = type === T.MAP ? new Map() : new Set();
+        this._refs[slot] = col;
+        this._enter();
+        const sz = this._rV();
+        if (type === T.MAP) for (let i = 0; i < sz; i++) { const k = this.readValue(); col.set(k, this.readValue()); }
+        else for (let i = 0; i < sz; i++) col.add(this.readValue());
+        this._depth--;
+        return col;
+      }
+      case 0x90: {
+        if (type !== T.DATE && type !== T.DATE_INVALID) break;
+        const slot = this._ri++;
+        let d;
+        if (type === T.DATE_INVALID) d = new Date(NaN);
+        else { this._need(8); d = new Date(this.view.getFloat64(this.pos, true)); this.pos += 8; }
+        this._refs[slot] = d;
+        return d;
+      }
+      case 0xA0: {
+        const slot = this._ri++;
+        this._enter();
+        const err = this._ver >= 8 ? this._rError(type, slot) : this._rErrorLegacy(type, slot);
+        this._depth--;
+        return err;
+      }
+      case 0xB0: {
+        if (type !== T.REGEXP) break;
+        const slot = this._ri++;
+        const src = this.readValue(), flags = this.readValue();
+        if (typeof src !== "string" || typeof flags !== "string") this._corrupt("Bad RegExp");
+        let re;
+        try { re = new RegExp(src, flags); } catch (e) { this._corrupt("Bad RegExp"); }
+        this._refs[slot] = re;
+        return re;
+      }
+      case 0xC0: {                            // legacy Blob/File placeholder (v6/v7 only)
+        if (type !== T.BLOB && type !== T.FILE) break;
+        const slot = this._ri++;
+        this._rV(); this._rV();
+        const v = { _type: "Binary" };
+        this._refs[slot] = v;
+        return v;
+      }
+      case 0xD0: {
+        if (type !== T.REFERENCE && type !== T.CIRCULAR_REF) break;
+        const id = this._rV();
+        if (id >= this._ri) this._corrupt(`Bad object reference #${id}`);
+        return this._refs[id];
+      }
+      case 0xE0: return this._rSpecial(type);
+      case 0xF0:
+        if (type === T.FUNCTION_PLACEHOLDER) return this._allowFn ? _placeholderFn : undefined;
+        break;
     }
-
-    // Typed arrays (0x60)
-    if (g === 0x60) { const v = this._rTypedArr(type); this._pushRef(v); return v; }
-    // Buffers (0x70)
-    if (g === 0x70) { const v = this._rArrayBuf(type); this._pushBuf(v); return v; }
-    // Date (0x90)
-    if (g === 0x90) { if (type === T.DATE_INVALID) return new Date(NaN); const t = this.view.getFloat64(this.pos, true); this.pos += 8; return new Date(t); }
-    // Error (0xA0)
-    if (g === 0xA0) return this._rError(type);
-    // RegExp (0xB0)
-    if (g === 0xB0) { return new RegExp(this.readValue(), this.readValue()); }
-    // Binary (0xC0)
-    if (g === 0xC0) { this._rV(); this._rV(); return { _type: "Binary" }; }
-    // Special / Symbol (0xE0)
-    if (g === 0xE0) return this._rSpecial(type);
-    // Extension (0xF0)
-    if (g === 0xF0) return this._allowFn ? function(){throw new Error("Function not serialized")} : undefined;
-
-    throw new Error(`Unknown type: 0x${type.toString(16)}`);
+    this.pos--;
+    this._corrupt(`Unknown type tag 0x${type.toString(16)}`);
   }
 
   // ── Read: varint ──────────────────────────────────────────────────
 
   _rV() {
-    let p = this.pos, byte = this.buffer[p++]; // FIX: was this.buf
-    if (!(byte & 0x80)) { this.pos = p; return byte; }
+    const b = this.buffer;
+    let p = this.pos, byte = b[p++];
+    if (!(byte & 0x80)) { if (p > this.end) fail("E_TRUNCATED", "Unexpected end of data"); this.pos = p; return byte; }
     let val = byte & 0x7F, shift = 7;
-    do { byte = this.buffer[p++]; val |= (byte & 0x7F) << shift; shift += 7; } while (byte & 0x80); // FIX: was this.buf
+    do {
+      if (shift > 28) this._corrupt("Varint too long");
+      byte = b[p++];
+      val |= (byte & 0x7F) << shift;
+      shift += 7;
+    } while (byte & 0x80);
+    if (p > this.end) fail("E_TRUNCATED", "Unexpected end of data");
     this.pos = p;
     return val >>> 0;
   }
 
-  // ── Read: fill containers ─────────────────────────────────────────
-
-  _rFill(val, type, g) {
-    if (g === 0x40) { // Array
-      if (type === T.ARRAY_EMPTY) return;
-      if (type === T.ARRAY_DENSE) { const n = this._rV(); for (let i = 0; i < n; i++) val[i] = this.readValue(); }
-      else if (type === T.ARRAY_SPARSE) { val.length = this._rV(); const c = this._rV(); for (let i = 0; i < c; i++) val[this._rV()] = this.readValue(); }
-      else { const d = this._rPacked(type); for (let i = 0; i < d.length; i++) val.push(d[i]); }
-    } else if (g === 0x50) { // Object
-      this.fillObject(val, type);
-    } else if (g === 0x80) { // Collection
-      const sz = this._rV();
-      if (type === T.MAP) { for (let i = 0; i < sz; i++) val.set(this.readValue(), this.readValue()); }
-      else { for (let i = 0; i < sz; i++) val.add(this.readValue()); }
+  // Keys are strings (or symbols in descriptor objects); a narrower dispatch than readValue.
+  _rKey() {
+    if (this.pos >= this.end) fail("E_TRUNCATED", "Unexpected end of data");
+    const type = this.buffer[this.pos++];
+    const g = type & 0xF0;
+    if (g === 0x30) {
+      if (type !== T.STRING_REF) return this._rStr(type);
+      const id = this._rV();
+      if (id >= this._si) this._corrupt(`Bad string reference #${id}`);
+      return this._strs[id];
     }
+    if (g === 0xE0) return this._rSpecial(type);
+    this.pos--;
+    this._corrupt(`Expected a property key, got tag 0x${type.toString(16)}`);
   }
 
-  // Opt 8: Split fillObject into monomorphic sub-functions to prevent megamorphic IC
-  fillObject(obj, type) {
-    if (type === T.OBJECT_EMPTY) return;
-    if (type === T.OBJECT_LITERAL || type === T.OBJECT_PLAIN) { this._fillLiteralObj(obj); }
-    else if (type === T.OBJECT_WITH_DESCRIPTORS) { this._fillDescriptorObj(obj); }
-    else if (type === T.OBJECT_WITH_METHODS) { this._fillMethodObj(obj); }
-    else if (type === T.OBJECT_CONSTRUCTOR) { this._fillConstructorObj(obj); }
-  }
+  // ── Read: containers ──────────────────────────────────────────────
 
-  _fillLiteralObj(obj) {
-    const n = this._rV(); for (let i = 0; i < n; i++) obj[this.readValue()] = this.readValue();
-  }
-
-  _fillDescriptorObj(obj) {
-    const n = this._rV();
-    for (let i = 0; i < n; i++) {
-      const key = this.readValue();
-      const flags = this.buffer[this.pos++];
-      const desc = { enumerable: !!(flags & 1), writable: !!(flags & 2), configurable: !!(flags & 4) };
-      if (flags & 8 || flags & 16) {
-        if (flags & 8) desc.get = this.readValue();
-        if (flags & 16) desc.set = this.readValue();
-      } else { desc.value = this.readValue(); }
-      Object.defineProperty(obj, key, desc);
-    }
-  }
-
-  _fillMethodObj(obj) {
-    const n = this._rV();
-    for (let i = 0; i < n; i++) {
-      const key = this.readValue();
-      const isFunc = this.buffer[this.pos++];
-      if (isFunc) {
-        if (this._allowFn && this._serializeFn) {
-          const src = this.readValue(); this.readValue(); // name
-          try { obj[key] = new Function("return " + src)(); } catch(e) { obj[key] = undefined; }
-        } else if (this._serializeFn) {
-          this.readValue(); this.readValue(); obj[key] = undefined;
-        } else {
-          this.pos++; // skip FUNCTION_PLACEHOLDER byte
-          obj[key] = this._allowFn ? function(){throw new Error("Not serialized")} : undefined;
+  _rFillArr(arr, type) {
+    switch (type) {
+      case T.ARRAY_EMPTY: return;
+      case T.ARRAY_DENSE: { const n = this._rV(); for (let i = 0; i < n; i++) arr[i] = this.readValue(); return; }
+      case T.ARRAY_SPARSE: {
+        const len = this._rV(), c = this._rV();
+        if (c > len) this._corrupt("Sparse array has more entries than length");
+        arr.length = len;
+        for (let i = 0; i < c; i++) {
+          const idx = this._rV();
+          if (idx >= len) this._corrupt("Sparse array index out of range");
+          arr[idx] = this.readValue();
         }
-      } else { obj[key] = this.readValue(); }
+        return;
+      }
     }
+    this.pos--;
+    this._corrupt(`Unknown array tag 0x${type.toString(16)}`);
   }
 
-  // Opt 9: Use Symbol instead of Object.defineProperty to avoid dictionary mode
-  _fillConstructorObj(obj) {
-    const ctorName = this.readValue();
-    const n = this._rV();
-    for (let i = 0; i < n; i++) obj[this.readValue()] = this.readValue();
-    obj[ctorSymbol] = ctorName;
+  _rPacked(type) {
+    const n = this._rV(), es = BPE[type], tb = n * es;
+    this._need(tb);                                   // bounds n by the payload before allocating
+    const arr = new Array(n), b = this.buffer, dv = this.view, p = this.pos;
+    switch (type) {
+      case T.ARRAY_PACKED_I8:  for (let i = 0; i < n; i++) arr[i] = (b[p + i] << 24) >> 24; break;
+      case T.ARRAY_PACKED_I16: for (let i = 0; i < n; i++) arr[i] = dv.getInt16(p + 2 * i, true); break;
+      case T.ARRAY_PACKED_I32: for (let i = 0; i < n; i++) arr[i] = dv.getInt32(p + 4 * i, true); break;
+      case T.ARRAY_PACKED_F32: for (let i = 0; i < n; i++) arr[i] = dv.getFloat32(p + 4 * i, true); break;
+      case T.ARRAY_PACKED_F64: for (let i = 0; i < n; i++) arr[i] = dv.getFloat64(p + 8 * i, true); break;
+    }
+    this.pos = p + tb;
+    return arr;
+  }
+
+  _rFillObj(obj, type) {
+    switch (type) {
+      case T.OBJECT_EMPTY: return;
+      case T.OBJECT_LITERAL: case T.OBJECT_PLAIN: {
+        const n = this._rV();
+        for (let i = 0; i < n; i++) { const k = this._rKey(); _setProp(obj, k, this.readValue()); }
+        return;
+      }
+      case T.OBJECT_WITH_DESCRIPTORS: {
+        const n = this._rV();
+        for (let i = 0; i < n; i++) {
+          const key = this._rKey();
+          this._need(1);
+          const flags = this.buffer[this.pos++];
+          if (flags & 24) {                  // legacy accessor entries: values were placeholders; skip
+            if (flags & 8) this.readValue();
+            if (flags & 16) this.readValue();
+            continue;
+          }
+          const value = this.readValue();
+          Object.defineProperty(obj, key, { value, enumerable: !!(flags & 1), writable: !!(flags & 2), configurable: !!(flags & 4) });
+        }
+        return;
+      }
+      case T.OBJECT_WITH_METHODS: {          // legacy (v6/v7); never written by v8
+        const n = this._rV();
+        for (let i = 0; i < n; i++) {
+          const key = this._rKey();
+          this._need(1);
+          const isFunc = this.buffer[this.pos++];
+          if (!isFunc) { _setProp(obj, key, this.readValue()); continue; }
+          if (this.pos < this.end && this.buffer[this.pos] === T.FUNCTION_PLACEHOLDER) this.pos++;
+          else { this.readValue(); this.readValue(); }   // legacy [source][name]: read and discard, never evaluated
+          _setProp(obj, key, this._allowFn ? _placeholderFn : undefined);
+        }
+        return;
+      }
+      case T.OBJECT_CONSTRUCTOR: {
+        const name = this.readValue();
+        if (typeof name !== "string") this._corrupt("Bad constructor name");
+        const n = this._rV();
+        for (let i = 0; i < n; i++) { const k = this._rKey(); _setProp(obj, k, this.readValue()); }
+        obj[ctorSymbol] = name;
+        return;
+      }
+    }
+    this.pos--;
+    this._corrupt(`Unknown object tag 0x${type.toString(16)}`);
   }
 
   // ── Read: numbers ─────────────────────────────────────────────────
 
   _rNum(type) {
-    let p = this.pos, v;
+    const p = this.pos, dv = this.view;
     switch (type) {
-      case T.INT8: v = (this.buffer[p] << 24) >> 24; this.pos = p+1; return v;
-      case T.INT16: v = this.view.getInt16(p, true); this.pos = p+2; return v;
-      case T.INT32: v = this.view.getInt32(p, true); this.pos = p+4; return v;
-      case T.UINT32: v = this.view.getUint32(p, true); this.pos = p+4; return v;
-      case T.FLOAT32: v = this.view.getFloat32(p, true); this.pos = p+4; return v;
-      case T.FLOAT64: v = this.view.getFloat64(p, true); this.pos = p+8; return v;
+      case T.INT8: this._need(1); this.pos = p + 1; return (this.buffer[p] << 24) >> 24;
+      case T.INT16: this._need(2); this.pos = p + 2; return dv.getInt16(p, true);
+      case T.INT32: this._need(4); this.pos = p + 4; return dv.getInt32(p, true);
+      case T.UINT32: this._need(4); this.pos = p + 4; return dv.getUint32(p, true);
+      case T.FLOAT32: this._need(4); this.pos = p + 4; return dv.getFloat32(p, true);
+      case T.FLOAT64: this._need(8); this.pos = p + 8; return dv.getFloat64(p, true);
+      case T.INT48: this._need(6); this.pos = p + 6; return dv.getInt16(p + 4, true) * 4294967296 + dv.getUint32(p, true);
       case T.NAN: return NaN;
       case T.INFINITY: return Infinity;
       case T.NEG_INFINITY: return -Infinity;
       case T.NEG_ZERO: return -0;
-      case T.VARINT: v = this._rV(); return this.buffer[this.pos++] ? -v : v; // FIX: was this.buf
     }
+    this.pos--;
+    this._corrupt(`Unknown number tag 0x${type.toString(16)}`);
   }
 
   // ── Read: bigint ──────────────────────────────────────────────────
 
   _rBigInt(type) {
     if (type === T.BIGINT_POS_SMALL || type === T.BIGINT_NEG_SMALL) {
+      this._need(8);
       const v = this.view.getBigInt64(this.pos, true); this.pos += 8; return v;
     }
+    if (type !== T.BIGINT_POS_LARGE && type !== T.BIGINT_NEG_LARGE) { this.pos--; this._corrupt("Unknown bigint tag"); }
     const neg = type === T.BIGINT_NEG_LARGE;
-    const len = this._rV(); let hex = "";
-    for (let i = len - 1; i >= 0; i--) hex += this.buffer[this.pos + i].toString(16).padStart(2, "0");
-    this.pos += len;
-    const v = BigInt("0x" + (hex || "0"));
+    const n = this._rV();
+    this._need(n);
+    const b = this.buffer, p = this.pos, full = n >> 3, tail = n & 7;
+    let v = 0n;
+    if (tail) for (let i = tail - 1; i >= 0; i--) v = (v << 8n) | BigInt(b[p + full * 8 + i]);
+    for (let c = full - 1; c >= 0; c--) v = (v << 64n) | this.view.getBigUint64(p + c * 8, true);
+    this.pos = p + n;
     return neg ? -v : v;
   }
 
@@ -1156,115 +1289,159 @@ class TurboSerial {
   _rStr(type) {
     if (type === T.STRING_EMPTY) return "";
     const b = this.buffer;
-
-    // ── Data-URI base64 fast path ──
-    if (type === T.STRING_DATA_URI_B64) {
-      const headerLen = this._rV();
-      // Header is ASCII; use the pre-generated decoder when it fits.
-      let header;
-      if (headerLen < 128) {
-        header = _ascDec[headerLen](b, this.pos);
-      } else {
-        header = this.dec.decode(b.subarray(this.pos, this.pos + headerLen));
-      }
-      this.pos += headerLen;
-      const binLen = this._rV();
-      const payload = _b64EncodeFrom(b, this.pos, binLen);
-      this.pos += binLen;
-      const str = header + payload;
-      if (str.length > 3) this._pushStr(str);
-      return str;
-    }
-
-    let len;
-    if (type === T.STRING_ASCII_TINY || type === T.STRING_ASCII_SHORT ||
-        type === T.STRING_UTF8_TINY || type === T.STRING_UTF8_SHORT) {
-      len = this.buffer[this.pos++]; // FIX: was this.buf
-    } else { len = this._rV(); }
-
     let str;
-    const isAsc = type === T.STRING_ASCII_TINY || type === T.STRING_ASCII_SHORT || type === T.STRING_ASCII_LONG;
-    if (isAsc && len < 128) {
-      str = _ascDec[len](b, this.pos);
-      this.pos += len;
+    if (type === T.STRING_DATA_URI_B64) {
+      const hl = this._rV(); this._need(hl);
+      const header = _asciiStr(b, this.pos, hl, this.dec); this.pos += hl;
+      const bl = this._rV(); this._need(bl);
+      str = header + _b64EncodeFrom(b, this.pos, bl); this.pos += bl;
+    } else if (type === T.STRING_UTF16) {
+      const n = this._rV(); this._need(n * 2);
+      str = _utf16Str(b, this.pos, n); this.pos += n * 2;
     } else {
-      str = this.dec.decode(b.subarray(this.pos, this.pos + len));
+      let len;
+      if (type === T.STRING_ASCII_TINY || type === T.STRING_ASCII_SHORT || type === T.STRING_UTF8_TINY || type === T.STRING_UTF8_SHORT) {
+        this._need(1); len = b[this.pos++];
+      } else if (type === T.STRING_ASCII_LONG || type === T.STRING_UTF8_LONG) {
+        len = this._rV();
+      } else {
+        this.pos--; this._corrupt(`Unknown string tag 0x${type.toString(16)}`);
+      }
+      this._need(len);
+      const isAsc = type === T.STRING_ASCII_TINY || type === T.STRING_ASCII_SHORT || type === T.STRING_ASCII_LONG;
+      str = isAsc ? _asciiStr(b, this.pos, len, this.dec) : this.dec.decode(b.subarray(this.pos, this.pos + len));
       this.pos += len;
     }
-    if (str.length > 3) this._pushStr(str);
+    if (str.length > 3) this._strs[this._si++] = str;   // same rule as the writer
     return str;
   }
 
-  // ── Read: packed arrays ───────────────────────────────────────────
-
-  _rPacked(type) {
-    const len = this._rV(), arr = new Array(len);
-    let p = this.pos;
-    switch (type) {
-      case T.ARRAY_PACKED_I8:  for (let i=0;i<len;i++) arr[i] = (this.buffer[p++]<<24)>>24; break;
-      case T.ARRAY_PACKED_I16: for (let i=0;i<len;i++) { arr[i] = this.view.getInt16(p,true); p+=2; } break;
-      case T.ARRAY_PACKED_I32: for (let i=0;i<len;i++) { arr[i] = this.view.getInt32(p,true); p+=4; } break;
-      case T.ARRAY_PACKED_F32: for (let i=0;i<len;i++) { arr[i] = this.view.getFloat32(p,true); p+=4; } break;
-      case T.ARRAY_PACKED_F64: for (let i=0;i<len;i++) { arr[i] = this.view.getFloat64(p,true); p+=8; } break;
-    }
-    this.pos = p; return arr;
-  }
-
-  // ── Read: typed arrays ────────────────────────────────────────────
+  // ── Read: typed arrays / DataView ─────────────────────────────────
 
   _rTypedArr(type) {
-    const shared = this.buffer[this.pos++]; // FIX: was this.buf
-    if (shared) {
+    const Ctor = TCTOR[type];
+    if (!Ctor) fail("E_UNSUPPORTED", `${TA_NAMES[type - 0x60]} is not available in this environment`);
+    this._need(1);
+    const flag = this.buffer[this.pos++];
+    const es = BPE[type], isDV = type === T.DATAVIEW;
+    if (flag === 1) {
       const bid = this._rV(), bo = this._rV(), len = this._rV();
-      return new (TCTOR[type])(this.deserializeBuffers[bid], bo, len);
+      if (bid >= this._bi) this._corrupt(`Bad buffer reference #${bid}`);
+      const ab = this._bufs[bid];
+      if (bo + len * es > ab.byteLength) this._corrupt("Typed array view exceeds its buffer");
+      return new Ctor(ab, bo, len);
     }
-    const bo = this._rV(), len = this._rV(), es = BPE[type] || 1;
-    if (type === T.BIGINT64ARRAY || type === T.BIGUINT64ARRAY) {
-      const vals = [];
-      for (let i = 0; i < len; i++) { vals.push(this.view.getBigInt64(this.pos, true)); this.pos += 8; }
-      return new (TCTOR[type])(vals);
-    }
-    const tb = len * es;
+    if (flag !== 0 && flag !== 2) this._corrupt("Bad typed array flag");
+    this._rV();                                   // byteOffset of the original view; the copy starts at 0
+    const len = this._rV(), tb = len * es;
+    this._need(tb);
     const ab = new ArrayBuffer(tb);
-    new Uint8Array(ab).set(this.buffer.subarray(this.pos, this.pos + tb));
+    if (LE || es === 1 || isDV) {
+      new Uint8Array(ab).set(this.buffer.subarray(this.pos, this.pos + tb));
+    } else {
+      const src = this.view, dst = new DataView(ab), p = this.pos;
+      for (let i = 0; i < tb; i += es) {
+        if (es === 2) dst.setUint16(i, src.getUint16(p + i, true));
+        else if (es === 4) dst.setUint32(i, src.getUint32(p + i, true));
+        else dst.setBigUint64(i, src.getBigUint64(p + i, true));
+      }
+    }
     this.pos += tb;
-    this._pushBuf(ab);
-    return new (TCTOR[type])(ab, 0, len);
+    if (flag === 0) this._bufs[this._bi++] = ab;
+    return isDV ? new DataView(ab) : new Ctor(ab, 0, len);
   }
-
-  // ── Read: ArrayBuffer ─────────────────────────────────────────────
 
   _rArrayBuf(type) {
     const len = this._rV();
-    const buf = this.buffer.buffer.slice(this.buffer.byteOffset + this.pos, this.buffer.byteOffset + this.pos + len);
+    this._need(len);
+    const start = this.buffer.byteOffset + this.pos;
+    let buf;
+    if (type === T.SHAREDARRAYBUFFER && SAB_CTOR) {
+      buf = new SAB_CTOR(len);
+      new Uint8Array(buf).set(this.buffer.subarray(this.pos, this.pos + len));
+    } else {
+      buf = this.buffer.buffer.slice(start, start + len);
+    }
     this.pos += len;
     return buf;
   }
 
   // ── Read: errors ──────────────────────────────────────────────────
 
-  _rError(type) {
-    const msg = this.readValue(), stack = this.readValue();
+  _rError(type, slot) {
+    let base = type, name = null;
+    if (type === T.CUSTOM_ERROR) {
+      this._need(1);
+      base = this.buffer[this.pos++];
+      if (!ERR_CTORS[base]) base = T.ERROR;
+      name = this.readValue();
+      if (typeof name !== "string") this._corrupt("Bad error name");
+    } else if (!ERR_CTORS[type]) {
+      this.pos--; this._corrupt(`Unknown error tag 0x${type.toString(16)}`);
+    }
+    const message = this.readValue(), stack = this.readValue();
+    if (typeof message !== "string" || typeof stack !== "string") this._corrupt("Bad error fields");
+    let err;
+    if (base === T.AGGREGATE_ERROR) {
+      err = HAS_AGG ? new AggregateError([], message) : Object.assign(new Error(message), { errors: [] });
+      this._refs[slot] = err;                 // registered before its children so cycles through .errors resolve
+      const n = this._rV(), errs = err.errors;
+      for (let i = 0; i < n; i++) errs.push(this.readValue());
+    } else {
+      err = new ERR_CTORS[base](message);
+      this._refs[slot] = err;
+    }
+    if (name !== null && name !== err.name) Object.defineProperty(err, "name", { value: name, writable: true, enumerable: false, configurable: true });
+    if (stack) err.stack = stack;
+    this._need(1);
+    const flags = this.buffer[this.pos++];
+    if (flags & 1) {
+      const cause = this.readValue();
+      Object.defineProperty(err, "cause", { value: cause, writable: true, enumerable: false, configurable: true });
+    }
+    const n = this._rV();
+    for (let i = 0; i < n; i++) {
+      const k = this._rKey(), v = this.readValue();
+      Object.defineProperty(err, k, { value: v, writable: true, enumerable: true, configurable: true });
+    }
+    return err;
+  }
+
+  // v6/v7 layout: [tag][message][stack]([varint n][errors]* for AggregateError)
+  _rErrorLegacy(type, slot) {
+    const message = this.readValue(), stack = this.readValue();
     let err;
     if (type === T.AGGREGATE_ERROR) {
-      const n = this._rV(), errs = [];
-      for (let i = 0; i < n; i++) errs.push(this.readValue());
-      err = new AggregateError(errs, msg);
-    } else { err = new (ERR_CTORS[type] || Error)(msg); }
-    if (stack) err.stack = stack;
+      err = HAS_AGG ? new AggregateError([], String(message)) : Object.assign(new Error(String(message)), { errors: [] });
+      this._refs[slot] = err;
+      const n = this._rV();
+      for (let i = 0; i < n; i++) err.errors.push(this.readValue());
+    } else {
+      err = new (ERR_CTORS[type] || Error)(String(message));
+      this._refs[slot] = err;
+    }
+    if (typeof stack === "string" && stack) err.stack = stack;
     return err;
   }
 
   // ── Read: symbols ─────────────────────────────────────────────────
 
   _rSpecial(type) {
-    if (type === T.SYMBOL) return Symbol(this.readValue());
-    if (type === T.SYMBOL_NO_DESC) return Symbol();
-    if (type === T.SYMBOL_GLOBAL) return Symbol.for(this.readValue());
-    if (type === T.SYMBOL_WELLKNOWN) return WELLKNOWN_BY_NAME.get(this.readValue()) || Symbol();
-    throw new Error(`Unknown special type: 0x${type.toString(16)}`);
+    switch (type) {
+      case T.SYMBOL_NO_DESC: return Symbol();
+      case T.SYMBOL: case T.SYMBOL_GLOBAL: case T.SYMBOL_WELLKNOWN: {
+        const s = this.readValue();
+        if (typeof s !== "string") this._corrupt("Bad symbol description");
+        if (type === T.SYMBOL) return Symbol(s);
+        if (type === T.SYMBOL_GLOBAL) return Symbol.for(s);
+        const wk = WELLKNOWN_BY_NAME.get(s);
+        return wk !== undefined ? wk : Symbol(s);
+      }
+    }
+    this.pos--;
+    this._corrupt(`Unknown symbol tag 0x${type.toString(16)}`);
   }
 }
 
-export { ctorSymbol };
+export { TurboSerial, TurboSerialError, ctorSymbol, T as TYPES };
 export default TurboSerial;
