@@ -63,9 +63,6 @@ class TurboSerialError extends Error {
 }
 function fail(code, message) { throw new TurboSerialError(code, message); }
 
-// ── Float32 precision scratch ─────────────────────────────────────────
-const _f32 = new Float32Array(1);
-
 // ── Base64 codec (data:*/*;base64,... compaction) ─────────────────────
 // Standard alphabet only, padded, canonical trailing bits. Anything else is
 // left alone as an ordinary string so it round-trips byte for byte.
@@ -323,8 +320,10 @@ function _patchV(buf, p, v, width) {
 class TurboSerial {
   /**
    * @param {object} [options]
-   * @param {boolean} [options.deduplication=true]  Track object/string identity: shared references and cycles round-trip.
-   *        With false ("tree mode") nothing is tracked; a cycle is reported as E_DEPTH.
+   * @param {boolean|"strings"} [options.deduplication=true]  true: object and string identity are tracked, so shared
+   *        references and cycles round-trip. "strings": only repeated strings (keys!) are deduplicated — no per-object
+   *        identity map, the fastest mode for tree-shaped data such as record arrays. false: nothing is tracked.
+   *        In "strings" and false modes a cycle is reported as E_DEPTH.
    * @param {boolean} [options.shareArrayBuffers=true]  Views over one ArrayBuffer stay views over one buffer.
    * @param {boolean} [options.packArrays=true]  Numeric JS arrays (>= 8 elements) are stored as packed binary.
    * @param {boolean} [options.allowFunction=false]  Functions become throwing placeholders instead of undefined.
@@ -341,7 +340,7 @@ class TurboSerial {
     const o = options;
     const pack = o.packArrays !== undefined ? !!o.packArrays : o.simdOptimization !== false;
     this.options = {
-      deduplication: o.deduplication !== false,
+      deduplication: o.deduplication === "strings" ? "strings" : o.deduplication !== false,
       shareArrayBuffers: o.shareArrayBuffers !== false,
       packArrays: pack,
       allowFunction: !!o.allowFunction,
@@ -354,7 +353,8 @@ class TurboSerial {
     };
 
     // Hot options as direct fields (monomorphic loads).
-    this._dedup        = this.options.deduplication;
+    this._dedup        = this.options.deduplication === true;      // object identity
+    this._dedupStr     = this.options.deduplication !== false;     // string identity (keys)
     this._shareBufs    = this.options.shareArrayBuffers;
     this._pack         = this.options.packArrays;
     this._allowFn      = this.options.allowFunction;
@@ -529,7 +529,7 @@ class TurboSerial {
     }
     if (this._dedup) this.refs.set(value, this.refs.size);
     if (++this._depth > this._maxDepth) {
-      fail("E_DEPTH", `Nesting deeper than maxDepth (${this._maxDepth}): cyclic input in tree mode, or raise maxDepth`);
+      fail("E_DEPTH", `Nesting deeper than maxDepth (${this._maxDepth}): cyclic input without object deduplication, or raise maxDepth`);
     }
     this._wObj(value);
     this._depth--;
@@ -548,7 +548,7 @@ class TurboSerial {
   // ── Write: string with dedup ──────────────────────────────────────
 
   _wStrDedup(value) {
-    if (this._dedup && value.length > 3) {
+    if (this._dedupStr && value.length > 3) {
       const sid = this.strings.get(value);
       if (sid !== undefined) { this._grow(6); this.buf[this.pos++] = T.STRING_REF; this._wV(sid); return; }
       this.strings.set(value, this.strings.size);
@@ -580,8 +580,7 @@ class TurboSerial {
       return;
     }
     if (v === (v >>> 0)) { b[p] = T.UINT32; dv.setUint32(p + 1, v, true); this.pos = p + 5; return; }
-    _f32[0] = v;
-    if (_f32[0] === v) { b[p] = T.FLOAT32; dv.setFloat32(p + 1, v, true); this.pos = p + 5; return; }
+    if (Math.fround(v) === v) { b[p] = T.FLOAT32; dv.setFloat32(p + 1, v, true); this.pos = p + 5; return; }
     if (v >= -0x800000000000 && v < 0x800000000000 && Number.isInteger(v)) {
       const hi = Math.floor(v / 4294967296);
       b[p] = T.INT48; dv.setUint32(p + 1, v - hi * 4294967296, true); dv.setInt16(p + 5, hi, true); this.pos = p + 7;
@@ -817,7 +816,7 @@ class TurboSerial {
         else if (v < min) min = v;
         else if (v > max) max = v;
       }
-      if (canF32) { _f32[0] = v; if (_f32[0] !== v) canF32 = false; }
+      if (canF32 && Math.fround(v) !== v) canF32 = false;
     }
     let type;
     if (allInt) type = (min >= -0x80 && max <= 0x7F) ? T.ARRAY_PACKED_I8 : (min >= -0x8000 && max <= 0x7FFF) ? T.ARRAY_PACKED_I16 : T.ARRAY_PACKED_I32;
@@ -1009,22 +1008,22 @@ class TurboSerial {
   readValue() {
     if (this.pos >= this.end) fail("E_TRUNCATED", `Unexpected end of data at offset ${this.pos}`);
     const type = this.buffer[this.pos++];
-    switch (type & 0xF0) {
-      case 0x00:
+    switch (type >> 4) {                     // dense 0..15: compiled to a jump table
+      case 0x0:
         if (type === T.NULL) return null;
         if (type === T.UNDEFINED) return undefined;
         if (type === T.FALSE) return false;
         if (type === T.TRUE) return true;
         break;
-      case 0x10: return this._rNum(type);
-      case 0x20: return this._rBigInt(type);
-      case 0x30: {
+      case 0x1: return this._rNum(type);
+      case 0x2: return this._rBigInt(type);
+      case 0x3: {
         if (type !== T.STRING_REF) return this._rStr(type);
         const id = this._rV();
         if (id >= this._si) this._corrupt(`Bad string reference #${id}`);
         return this._strs[id];
       }
-      case 0x40: {
+      case 0x4: {
         const slot = this._ri++;
         if (type >= T.ARRAY_PACKED_I8 && type <= T.ARRAY_PACKED_F64) {   // no children: decode, then register
           const packed = this._rPacked(type);
@@ -1036,20 +1035,20 @@ class TurboSerial {
         this._enter(); this._rFillArr(arr, type); this._depth--;
         return arr;
       }
-      case 0x50: {
+      case 0x5: {
         const slot = this._ri++;
         const obj = {};
         this._refs[slot] = obj;
         this._enter(); this._rFillObj(obj, type); this._depth--;
         return obj;
       }
-      case 0x60: {
+      case 0x6: {
         const slot = this._ri++;
         const v = this._rTypedArr(type);
         this._refs[slot] = v;
         return v;
       }
-      case 0x70: {
+      case 0x7: {
         if (type === T.BUFFER_REF) {
           const id = this._rV();
           if (id >= this._bi) this._corrupt(`Bad buffer reference #${id}`);
@@ -1062,7 +1061,7 @@ class TurboSerial {
         this._bufs[this._bi++] = v;
         return v;
       }
-      case 0x80: {
+      case 0x8: {
         if (type !== T.MAP && type !== T.SET) break;
         const slot = this._ri++;
         const col = type === T.MAP ? new Map() : new Set();
@@ -1074,7 +1073,7 @@ class TurboSerial {
         this._depth--;
         return col;
       }
-      case 0x90: {
+      case 0x9: {
         if (type !== T.DATE && type !== T.DATE_INVALID) break;
         const slot = this._ri++;
         let d;
@@ -1083,14 +1082,14 @@ class TurboSerial {
         this._refs[slot] = d;
         return d;
       }
-      case 0xA0: {
+      case 0xA: {
         const slot = this._ri++;
         this._enter();
         const err = this._ver >= 8 ? this._rError(type, slot) : this._rErrorLegacy(type, slot);
         this._depth--;
         return err;
       }
-      case 0xB0: {
+      case 0xB: {
         if (type !== T.REGEXP) break;
         const slot = this._ri++;
         const src = this.readValue(), flags = this.readValue();
@@ -1100,7 +1099,7 @@ class TurboSerial {
         this._refs[slot] = re;
         return re;
       }
-      case 0xC0: {                            // legacy Blob/File placeholder (v6/v7 only)
+      case 0xC: {                             // legacy Blob/File placeholder (v6/v7 only)
         if (type !== T.BLOB && type !== T.FILE) break;
         const slot = this._ri++;
         this._rV(); this._rV();
@@ -1108,14 +1107,14 @@ class TurboSerial {
         this._refs[slot] = v;
         return v;
       }
-      case 0xD0: {
+      case 0xD: {
         if (type !== T.REFERENCE && type !== T.CIRCULAR_REF) break;
         const id = this._rV();
         if (id >= this._ri) this._corrupt(`Bad object reference #${id}`);
         return this._refs[id];
       }
-      case 0xE0: return this._rSpecial(type);
-      case 0xF0:
+      case 0xE: return this._rSpecial(type);
+      case 0xF:
         if (type === T.FUNCTION_PLACEHOLDER) return this._allowFn ? _placeholderFn : undefined;
         break;
     }
@@ -1300,12 +1299,13 @@ class TurboSerial {
       str = _utf16Str(b, this.pos, n); this.pos += n * 2;
     } else {
       let len;
-      if (type === T.STRING_ASCII_TINY || type === T.STRING_ASCII_SHORT || type === T.STRING_UTF8_TINY || type === T.STRING_UTF8_SHORT) {
-        this._need(1); len = b[this.pos++];
-      } else if (type === T.STRING_ASCII_LONG || type === T.STRING_UTF8_LONG) {
-        len = this._rV();
-      } else {
-        this.pos--; this._corrupt(`Unknown string tag 0x${type.toString(16)}`);
+      switch (type) {
+        case T.STRING_ASCII_TINY: case T.STRING_ASCII_SHORT: case T.STRING_UTF8_TINY: case T.STRING_UTF8_SHORT:
+          this._need(1); len = b[this.pos++]; break;
+        case T.STRING_ASCII_LONG: case T.STRING_UTF8_LONG:
+          len = this._rV(); break;
+        default:
+          this.pos--; this._corrupt(`Unknown string tag 0x${type.toString(16)}`);
       }
       this._need(len);
       const isAsc = type === T.STRING_ASCII_TINY || type === T.STRING_ASCII_SHORT || type === T.STRING_ASCII_LONG;
