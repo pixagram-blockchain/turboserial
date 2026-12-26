@@ -1,43 +1,84 @@
 {
   "name": "@pixagram/turboserial",
-  "version": "0.5.2",
-  "description": "Ultra-optimized JavaScript serializer with comprehensive type support and circular reference handling",
-  "devDependencies": {
-    "@babel/core": "^7.23.6",
-    "@babel/plugin-transform-optional-chaining": "^7.28.6",
-    "@babel/preset-env": "^7.23.6",
-    "babel-loader": "~8.3.0",
-    "path": "~0.12.7",
-    "uglifyjs-3-webpack-plugin": "~1.2.4",
-    "webpack": "~4.37.0",
-    "webpack-cli": "~4.10.0"
+  "version": "0.6.0",
+  "description": "Fast, compact binary serializer for JavaScript: cycles, shared references, Map, Set, BigInt, typed arrays, errors and more. No dependencies, no eval.",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./index.js",
+  "types": "./index.d.ts",
+  "unpkg": "./dist/browser.min.js",
+  "jsdelivr": "./dist/browser.min.js",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.ts",
+        "default": "./index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      },
+      "default": "./index.js"
+    },
+    "./index.js": "./index.js",
+    "./browser.js": "./browser.js",
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
   },
-  "build": {},
+  "sideEffects": [
+    "./browser.js",
+    "./dist/browser.min.js"
+  ],
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "browser.js",
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node test/run.mjs",
+    "benchmark": "node bench/run.mjs",
+    "prepack": "npm run build && npm test"
+  },
+  "devDependencies": {
+    "@msgpack/msgpack": "^3.1.3",
+    "cbor-x": "^1.6.12",
+    "esbuild": "^0.28.2",
+    "msgpackr": "^2.1.6"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "author": "Affolter Matias",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pixagram-blockchain/turboserial.git"
+  },
+  "homepage": "https://github.com/pixagram-blockchain/turboserial#readme",
+  "bugs": {
+    "url": "https://github.com/pixagram-blockchain/turboserial/issues"
+  },
   "keywords": [
     "serialization",
     "serializer",
     "binary",
-    "performance",
-    "simd",
-    "bigint",
-    "circular-references",
-    "typed-arrays",
-    "javascript",
-    "fast",
-    "optimization",
+    "structured-clone",
     "messagepack",
-    "alternative"
+    "cbor",
+    "circular-references",
+    "bigint",
+    "typed-arrays",
+    "map",
+    "set",
+    "indexeddb",
+    "performance",
+    "javascript",
+    "typescript"
   ],
-  "scripts": {
-    "build": "NODE_OPTIONS=--openssl-legacy-provider NODE_ENV=production webpack --node-env production"
-  },
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/pixagram-blockchain/turboserial"
-  },
   "engines": {
-    "node": ">=0.8.0"
+    "node": ">=14"
   }
 }

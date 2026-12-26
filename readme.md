@@ -1,321 +1,232 @@
-# TurboSerial V 0.5.1 - Ultra-Optimized JavaScript Serializer
- 
+# @pixagram/turboserial
+
 ![Logo](https://github.com/pixagram-blockchain/turboserial/blob/main/logo.jpg?raw=true)
- 
+
 ![npm version](https://img.shields.io/npm/v/@pixagram/turboserial)
 ![license](https://img.shields.io/npm/l/@pixagram/turboserial)
-![size](https://img.shields.io/bundlephobia/minzip/@pixagram/turboserial)
- 
-**TurboSerial** is a cutting-edge JavaScript serialization library designed for maximum performance and comprehensive type support. Built with an asm.js-style `Int32Array` heap architecture, SIMD-lane-style block processing, generation-gated view caching, and getter/setter property accessors for hot-path memory performance, it delivers exceptional speed while supporting virtually all JavaScript data types including circular references, BigInt, typed arrays, and complex object structures.
- 
-## 🚀 Key Features
- 
-- **Ultra-Fast Performance**: SIMD-optimized processing with 128-bit alignment and 4-wide lane block analysis
-- **asm.js-Style Heap Architecture**: `Int32Array` control heap for JIT-optimized position tracking and integer specialization
-- **Getter/Setter Memory Accessors**: Property accessors proxy through typed heap arrays, eliminating hidden class lookups on hot paths
-- **Generation-Gated View Cache**: Typed array views lazily created and cached, automatically invalidated on reallocation
-- **Comprehensive Type Support**: 140+ data types and edge cases
-- **Circular Reference Handling**: Automatic detection and resolution
-- **Memory Efficient**: Advanced pooling, deduplication, and full `resetMemory()` lifecycle control
-- **BigInt Support**: Full BigInt serialization including large values
-- **Typed Array Optimization**: Native support for all typed array types
-- **String Optimization**: ASCII/UTF-8 detection with size-based encoding
-- **Array Packing**: Automatic optimization for numeric arrays with SIMD-lane-style analysis
-- **Secure by Default**: No `eval()` or `new Function()` calls unless explicitly opted in
-- **Zero Dependencies**: Lightweight, self-contained library
- 
-## 📦 Installation
- 
-```bash
+
+A fast, compact binary serializer for JavaScript values, including the ones JSON cannot hold: cycles and
+shared references, `Map`, `Set`, `Date`, `RegExp`, `BigInt`, typed arrays, errors, symbols, `undefined`,
+`NaN`, `-0` and sparse arrays.
+
+- **No dependencies, no code generation.** It never uses `eval` or `new Function`, so it runs under a strict
+  Content Security Policy.
+- **Safe on untrusted input.** Damaged payloads throw a `TurboSerialError`; lengths are checked before
+  memory is allocated; nesting is limited; function source is never stored or run.
+- **Stable on disk.** Every payload written since 0.3.0 can be read.
+- **Runs in** browsers, workers, Node 14 and later, and Bun; tested in Chrome, Firefox and WebKit. 13.8 kB gzipped,
+  TypeScript declarations included.
+
+## Install
+
+```
 npm install @pixagram/turboserial
 ```
- 
-## 🔧 Usage
- 
-### Basic Serialization
- 
-```javascript
-import TurboSerial from '@pixagram/turboserial';
- 
-const serializer = new TurboSerial();
- 
-// Serialize any JavaScript value
-const data = {
-  string: 'Hello, World!',
-  number: 42,
-  bigint: 123456789012345678901234567890n,
-  array: [1, 2, 3, 4, 5],
-  date: new Date(),
-  map: new Map([['key', 'value']]),
-  typedArray: new Float32Array([1.1, 2.2, 3.3])
-};
- 
-const serialized = serializer.serialize(data);
-const deserialized = serializer.deserialize(serialized);
+
+```js
+import TurboSerial from "@pixagram/turboserial";                  // ES modules
+const { TurboSerial } = require("@pixagram/turboserial");         // CommonJS
 ```
- 
-### Advanced Configuration
- 
-```javascript
-const serializer = new TurboSerial({
-  compression: false,           // Enable compression
-  deduplication: true,          // Enable reference deduplication
-  shareArrayBuffers: true,      // Share ArrayBuffer references
-  simdOptimization: true,       // Enable SIMD optimizations
-  detectCircular: true,         // Detect circular references
-  allowFunction: false,         // Allow function storage/retrieval (security gate)
-  serializeFunctions: false,    // Capture and reconstruct function source
-  preservePropertyDescriptors: true, // Preserve property descriptors
-  memoryPoolSize: 65536         // Initial memory pool size
-});
+
+```html
+<script src="https://unpkg.com/@pixagram/turboserial"></script>   <!-- defines window.TurboSerial -->
 ```
- 
-### Function Handling
- 
-By default, TurboSerial never calls `eval()` or `new Function()`. Function-valued properties are silently omitted during serialization and return as `undefined` on deserialization. This is controlled by the `allowFunction` option which acts as a security gate.
- 
-```javascript
-// Default — safe, no eval() ever
-const safe = new TurboSerial();
- 
-// Functions exist as throwing placeholders, but still no eval()
-const withPlaceholders = new TurboSerial({
-  allowFunction: true
-});
- 
-// Full round-trip — function source is captured and reconstructed via new Function()
-const withFunctions = new TurboSerial({
-  allowFunction: true,
-  serializeFunctions: true
-});
+
+## Usage
+
+```js
+const serializer = new TurboSerial();      // keep it and reuse it
+
+const user = { name: "Aïcha", balance: 12345678901234567890n, seen: new Date(), tags: new Set(["pixel"]) };
+user.self = user;
+
+const bytes = serializer.serialize(user);  // Uint8Array
+const copy = serializer.deserialize(bytes);
+
+copy.self === copy;                        // true
+copy.tags.has("pixel");                    // true
 ```
- 
-| `allowFunction` | `serializeFunctions` | Behavior |
+
+`deserialize()` accepts a `Uint8Array`, any other view, an `ArrayBuffer` or a `SharedArrayBuffer`.
+
+## Choosing a mode
+
+`deduplication` decides what the serializer keeps track of. It is the one option worth thinking about.
+
+| `deduplication` | repeated strings and property names | shared objects and cycles | use it for |
+|---|---|---|---|
+| `true` (default) | written once | preserved | anything; graphs |
+| `"strings"` | written once | an object met twice is written twice; a cycle throws `E_DEPTH` | documents, records, API responses |
+| `false` | written every time | as for `"strings"` | payloads that are compressed afterwards |
+
+The mode only affects writing. Any instance reads the payloads of every mode, so it can be changed for an
+existing database without migrating it.
+
+## Options
+
+```js
+new TurboSerial({ deduplication: "strings", strict: true });
+```
+
+| option | default | effect |
 |---|---|---|
-| `false` (default) | *(forced false)* | Functions ignored entirely. No `eval()`. Properties become `undefined`. |
-| `true` | `false` | Functions stored as **placeholders** that throw when called. No `eval()`. |
-| `true` | `true` | Full round-trip. Function source captured and reconstructed via `new Function()`. |
- 
-> ⚠️ **Security Note**: Only enable `allowFunction: true` with `serializeFunctions: true` when you fully trust the serialized data. Reconstructing functions from arbitrary source strings via `new Function()` can execute arbitrary code.
- 
-### Circular References
- 
-```javascript
-const obj = { name: 'parent' };
-obj.self = obj;  // Circular reference
- 
-const serialized = serializer.serialize(obj);
-const deserialized = serializer.deserialize(serialized);
-// deserialized.self === deserialized (circular reference preserved)
+| `deduplication` | `true` | see above |
+| `shareArrayBuffers` | `true` | typed arrays over one `ArrayBuffer` stay on one buffer, if the buffer or a view of all of it is written before the partial views |
+| `packArrays` | `true` | arrays of 8 or more numbers are stored as packed binary |
+| `strict` | `false` | throw instead of dropping or changing anything, see [below](#what-comes-back) |
+| `sortKeys` | `false` | write properties in sorted order: equal objects give equal bytes |
+| `preservePropertyDescriptors` | `false` | keep symbol keys and hidden, read-only and non-configurable properties of plain objects |
+| `assumePlainObjects` | `false` | skip the property checks of the two options above when you know that objects are ordinary |
+| `allowFunction` | `false` | functions come back as placeholders that throw when called, instead of being dropped |
+| `zeroMemory` | `false` | overwrite the internal buffer after every `serialize()`, see [Key material](#key-material) |
+| `maxDepth` | `1024` | nesting limit, for writing and reading |
+| `memoryPoolSize` | `65536` | initial size of the internal buffer |
+
+## API
+
+- **`serialize(value) → Uint8Array`** — the result owns its memory.
+- **`serializeView(value) → Uint8Array`** — the same bytes without the final copy: a view of the internal buffer,
+  valid until the next call on this instance. For consumers that are done with their input when they return: hashing,
+  `fs.writeSync()`, or `crypto.subtle.encrypt()`, which copies it before it returns its promise.
+- **`deserialize(bytes) → value`**
+- **`resetMemory({ zero = true, shrink = false }) → this`** — zeroes the internal buffer and forgets cached property
+  names; `shrink` also releases memory beyond `memoryPoolSize`. Rarely needed: after a large payload the buffer
+  shrinks by itself once a run of small ones follows.
+- **`resetState()`** — kept for compatibility; every call cleans up after itself.
+- **`TurboSerialError`** — has a `code`:
+
+| code | meaning |
+|---|---|
+| `E_MAGIC`, `E_VERSION`, `E_INPUT` | not a TurboSerial payload, one from a newer release, or not bytes at all |
+| `E_TRUNCATED`, `E_CORRUPT`, `E_TRAILING` | the payload is cut short, damaged, or followed by more bytes |
+| `E_DEPTH` | nested deeper than `maxDepth`, or a cycle without object deduplication |
+| `E_UNSUPPORTED` | `Blob`/`File`, a type this environment lacks, or refused by `strict` |
+| `E_FUNCTION`, `E_BUSY`, `E_TOO_LARGE` | a placeholder was called; memory was reset in the middle of a call; more than 4 GiB |
+
+## What comes back
+
+**The same:** all primitives, plain objects, arrays with holes, `Map`, `Set`, `Date` (also invalid ones),
+`RegExp`, `ArrayBuffer`, `SharedArrayBuffer` (as a copy), `DataView`, every typed array including `Float16Array`,
+registered and well-known symbols, and errors with their name, message, stack, `cause`, `errors` and extra properties.
+Strings survive exactly, including lone surrogates.
+
+**Something else**, unless `strict` is on, which throws `E_UNSUPPORTED` for each of these:
+
+| in | out |
+|---|---|
+| functions | dropped from objects, `undefined` in arrays |
+| class instances | plain objects that carry the class name under `ctorSymbol` |
+| subclasses of `Map`, `Array`, typed arrays … (also Node's `Buffer`) | the built-in class |
+| `new Number(5)`, `new String("a")` … | the primitive |
+| getters | their current value |
+| symbol keys, hidden properties, extra properties on arrays and built-ins | dropped |
+
+A few things change even in strict mode: objects without a prototype get the ordinary one, frozen objects come back
+unfrozen, `lastIndex` of a regular expression restarts at 0, buffers lose their resizability, a view on shared memory
+becomes a view on an ordinary copy, and extra properties on typed arrays are dropped. `Blob` and `File` always throw,
+because reading them is asynchronous; serialize `await blob.arrayBuffer()`.
+
+To restore class instances:
+
+```js
+import TurboSerial, { ctorSymbol } from "@pixagram/turboserial";
+
+const classes = { Point };
+function revive(value) {
+  const Class = classes[value[ctorSymbol]];
+  if (Class) { delete value[ctorSymbol]; Object.setPrototypeOf(value, Class.prototype); }
+  return value;
+}
 ```
- 
-### Memory Lifecycle Control
- 
-TurboSerial distinguishes between two levels of reset:
- 
-- **`resetState()`** — Called automatically between `serialize()` calls. Clears tracking maps and resets the write cursor. The underlying buffer is kept intact for reuse.
-- **`resetMemory()`** — Full deep reset. Zeros the buffer, clears all internal state (serialization + deserialization), invalidates typed view caches, and optionally shrinks oversized buffers. Use between independent workloads to reclaim memory and prevent cross-operation data leakage.
- 
-```javascript
-const ts = new TurboSerial();
- 
-// Heavy workload that grows the internal buffer
-ts.serialize(new Uint8Array(1_000_000));
- 
-// Full reset — zeros buffer, clears all state
-ts.resetMemory();
- 
-// Full reset with buffer shrink — reclaims oversized allocations
-ts.resetMemory({ shrink: true });
- 
-// Skip zeroing for pure performance (no security concern)
-ts.resetMemory({ zero: false });
- 
-// Nuclear option — also rebuilds type detector internal maps
-ts.resetMemory({ recreateDetector: true });
- 
-// Chainable
-const result = ts.resetMemory().serialize({ fresh: true });
+
+## Key material
+
+An instance keeps its internal buffer between calls, so the last payload stays in memory until it is overwritten.
+For secrets, do one of these:
+
+```js
+const sealed = new TurboSerial({ zeroMemory: true });    // zeroes its buffer after every serialize()
+
+const view = serializer.serializeView(secret);           // or: use the bytes in place, then zero them.
+const pending = crypto.subtle.encrypt(algorithm, key, view);
+view.fill(0);                                            // This view IS the internal buffer.
+const box = await pending;
 ```
- 
-| Option | Default | Description |
+
+Zeroing the result of `serialize()` is not enough: that is a copy. Strings inside your own objects cannot be zeroed in
+JavaScript at all; keep keys in `Uint8Array`s.
+
+## Performance
+
+Measured in Chrome 159 with `bench/`. Every library handles all workloads in turn, so none benefits from an engine that
+has specialised on a single one. Medians, best of 7 runs, on a shared x64 cloud machine: read the pattern, not a cell. Bold is
+within 5% of the best.
+
+| write / read, µs | JSON | msgpackr | cbor-x | @msgpack/ msgpack | TurboSerial | TurboSerial `"strings"` |
+|---|---:|---:|---:|---:|---:|---:|
+| small document | 2.3 / **1.0** | **1.1** / 2.0 | 1.7 / 2.0 | 2.0 / 2.0 | 2.0 / 1.4 | 1.8 / 1.3 |
+| post with 40 votes | 28 / **12** | 23 / 35 | 31 / 39 | 33 / 31 | 21 / 16 | **18** / 15 |
+| feed of 20 posts | 243 / **112** | 206 / 296 | 292 / 302 | 326 / 260 | 199 / 123 | **164** / 123 |
+| 1 000 records | 570 / **288** | 636 / 1 129 | 910 / 1 179 | 805 / 967 | 467 / 413 | **416** / 402 |
+| index of 2 000 entries | 357 / **229** | **236** / 438 | 412 / 462 | 384 / 523 | 477 / 248 | 278 / **231** |
+| 10 000 integers | 268 / 110 | 192 / 142 | 260 / 166 | 217 / 157 | **70** / **24** | **70** / **23** |
+| 10 000 doubles | 831 / 257 | 146 / 103 | 230 / 112 | 176 / 122 | **72** / **25** | **70** / **24** |
+| 60 kB of mixed text | **138** / 94 | **134** / 66 | **136** / 67 | 253 / **38** | **140** / 68 | **140** / 67 |
+| 256 × 256 RGBA pixels | 33 560 / 16 177 | **121** / **0.5** | **123** / **0.5** | **119** / 0.6 | 128 / 114 | **125** / 119 |
+
+| size, bytes | JSON | msgpackr | cbor-x | @msgpack/ msgpack | TurboSerial, both modes |
+|---|---:|---:|---:|---:|---:|
+| small document | 283 | 223 | 226 | **217** | 250 |
+| post with 40 votes | 6 729 | 5 762 | 5 766 | 5 676 | **4 493** |
+| feed of 20 posts | 63 624 | 55 874 | 55 885 | 55 274 | **42 619** |
+| 1 000 records | 186 345 | 139 815 | 140 699 | 137 815 | **94 816** |
+| index of 2 000 entries | 94 036 | 76 029 | 78 030 | **76 027** | 78 049 |
+| 10 000 integers | 61 588 | 29 918 | 29 920 | 29 918 | **20 020** |
+| 10 000 doubles | 181 621 | 90 003 | 90 003 | 90 003 | **80 020** |
+
+- **Objects:** TurboSerial is the fastest writer of posts, feeds and records here, and its result is a third to a half
+  smaller than JSON. msgpackr is ahead on very small documents, because it returns slices of a shared buffer;
+  `serializeView()` does the same here. In the default mode, keeping track of thousands of small arrays costs time (the
+  index): use `"strings"` when there are no cycles.
+- **Reading plain records:** `JSON.parse` is still the fastest in Chrome. If your data is plain JSON and only reading
+  speed counts, use JSON.
+- **Numbers:** packed arrays are read 5 to 10 times faster than JSON and 4 to 7 times faster than the other binary formats.
+- **Bytes:** the others return a view into the payload when reading; TurboSerial copies, so that a small array does not keep a
+  large payload alive and later changes to one do not show up in the other.
+- **Objects used as dictionaries** with thousands of ids as keys gain nothing from the name cache and run at about the
+  speed of 0.5.
+
+Keep one instance and reuse it. For very small payloads, allocating the result is a third to a half of the cost; use
+`serializeView()` where the bytes are consumed at once.
+
+## Payload format
+
+A payload starts with the bytes `36 52 42 54`, a version byte (8), and three 32-bit counts; the value follows as a tag
+byte and its data, everything little-endian. The layouts are documented next to the code that writes them in
+[`index.js`](index.js).
+
+| written by | version | read by 0.6 |
 |---|---|---|
-| `shrink` | `false` | Shrink buffer back toward `memoryPoolSize` if oversized (>4× initial) and peak usage was below 50% capacity |
-| `zero` | `true` | Zero the used buffer region (prevents stale data leakage, helps GC) |
-| `recreateDetector` | `false` | Rebuild `UltraTypeDetector` and `SIMDProcessor` (clears their internal lookup maps) |
- 
-> 💡 **When to use**: Call `resetMemory()` between independent batches (e.g. processing different files, switching contexts in a long-lived server). For rapid serialize/deserialize cycles on related data, the automatic `resetState()` is sufficient.
- 
-## 🧪 Compatibility Test Results
- 
-TurboSerial has been extensively tested with 140+ test cases covering all JavaScript data types and edge cases:
- 
-| Test Category | Test Count | Status | Description |
-|---------------|------------|--------|-------------|
-| **Primitives** | 8 | ✅ Pass | null, undefined, boolean, NaN, Infinity |
-| **Numbers** | 12 | ✅ Pass | int8, int16, int32, float32, float64, special values |
-| **BigInt** | 6 | ✅ Pass | Small/large positive/negative BigInt values |
-| **Strings** | 10 | ✅ Pass | Empty, ASCII, UTF-8, various sizes, unicode |
-| **Arrays** | 15 | ✅ Pass | Dense, sparse, empty, packed numeric arrays |
-| **Objects** | 12 | ✅ Pass | Plain, constructor, empty, nested objects |
-| **Typed Arrays** | 11 | ✅ Pass | All typed array types, DataView, alignment |
-| **Collections** | 8 | ✅ Pass | Map, Set, WeakMap, WeakSet with complex keys |
-| **Dates** | 4 | ✅ Pass | Valid dates, invalid dates, edge cases |
-| **Errors** | 9 | ✅ Pass | All error types, AggregateError, custom errors |
-| **RegExp** | 3 | ✅ Pass | Various patterns and flags |
-| **ArrayBuffer** | 5 | ✅ Pass | ArrayBuffer, SharedArrayBuffer, views |
-| **Symbols** | 4 | ✅ Pass | Local and global symbols |
-| **Binary Objects** | 4 | ✅ Pass | Blob, File objects (browser environment) |
-| **Circular References** | 8 | ✅ Pass | Object/array circular references |
-| **References** | 6 | ✅ Pass | Object deduplication, shared references |
-| **SIMD Optimization** | 5 | ✅ Pass | Packed arrays, SIMD-compatible data |
-| **Large Objects** | 4 | ✅ Pass | Large arrays, deep nesting, memory stress |
-| **Complex Structures** | 6 | ✅ Pass | Mixed types, deep nesting, real-world data |
-| **Edge Cases** | 4 | ✅ Pass | Sparse arrays, deleted properties, prototypes |
- 
-**Total: 140 tests passed** ✅
- 
-## ⚡ Performance Comparison
- 
-TurboSerial is designed to be one of the fastest JavaScript serializers available, comparable to MessagePack in speed while supporting significantly more data types and features:
- 
-| Feature | TurboSerial | MessagePack | JSON | Others |
-|---------|-------------|-------------|------|--------|
-| **Speed** | 🔥🔥 | 🔥🔥 | 🔥🔥 | 🔥+ |
-| **Type Support** | ✅ Comprehensive | ❌ Limited | ❌ Very Limited | ❌ Varies |
-| **Memory Lifecycle** | ✅ `resetMemory()` | ❌ None | ❌ None | ❌ Varies |
-| **JIT Optimization** | ✅ asm.js heap | ❌ Plain props | ❌ N/A | ❌ Varies |
- 
-## 🎯 Supported Data Types
- 
-### Core Types
-- `null`, `undefined`
-- `boolean` (true/false)
-- `number` (int8, int16, int32, uint32, float32, float64, NaN, ±Infinity, -0)
-- `bigint` (small and large values)
-- `string` (ASCII/UTF-8 optimized)
-- `symbol` (local, global, and well-known)
- 
-### Complex Types
-- `Array` (dense, sparse, packed numeric)
-- `Object` (plain, literal, constructor, with descriptors, with methods)
-- `Date` (valid and invalid)
-- `RegExp` (all patterns and flags)
-- `Error` (all standard error types + AggregateError)
-- `Function` (opt-in via `allowFunction` + `serializeFunctions`)
- 
-### Binary Types
-- `ArrayBuffer`, `SharedArrayBuffer`
-- All typed arrays (`Uint8Array`, `Float32Array`, etc.)
-- `DataView`
-- `Blob`, `File` (browser environment)
- 
-### Collections
-- `Map`, `Set`
-- `WeakMap`, `WeakSet`
- 
-### Advanced Features
-- Circular references
-- Object deduplication
-- ArrayBuffer sharing
-- SIMD-optimized packed arrays with 4-wide lane analysis
-- Property descriptor preservation
-- Full memory lifecycle control (`resetMemory()` with shrink/zero options)
-- asm.js-style `Int32Array` heap with generation-gated view caching
- 
-## 🏗️ Architecture
- 
-TurboSerial employs several advanced techniques for optimal performance:
- 
-### asm.js-Style Heap Architecture
-The memory pool's hot state (`pos`, `size`, `generation`, `peakPos`) lives in a single `Int32Array(4)` control heap rather than plain object properties. JIT engines compile typed array element access to near-register-speed loads and stores, eliminating the hidden class lookups and polymorphic inline cache misses that plain property access can cause under serialization pressure. All arithmetic uses `|0` coercion throughout for integer specialization — the same pattern that asm.js uses to hint the engine toward integer-only codegen.
- 
-### Getter/Setter Property Accessors
-`pos`, `size`, and all typed views (`f32View`, `f64View`, `i32View`, `u32View`) are implemented as get/set accessors that proxy through the `_heap` control array and a generation-gated view cache. This gives external code clean property syntax (`pool.pos`, `pool.i32View`) while all internal hot paths read/write `_heap[0]` directly — keeping the JIT monomorphic and avoiding the accessor overhead on the tightest loops.
- 
-### Generation-Gated View Cache
-Typed array views (`Float32Array`, `Int32Array`, etc.) over the pool buffer are lazily created on first access and cached until a buffer reallocation bumps the generation counter in `_heap[2]`. This means repeated access during packed array writes hits the cache instead of constructing new typed views on every call, while still guaranteeing stale views are never used after a realloc.
- 
-### SIMD-Lane-Style Block Processing
-The `SIMDProcessor.analyzeNumericArray()` method processes arrays in 4-wide blocks that simulate 128-bit SIMD lanes — 4 elements are loaded, integer-checked, min/max-reduced, and float32-precision-tested per iteration with pairwise reduction. A pre-allocated `Float32Array(1)` scratch buffer avoids per-call allocation for precision checks. Scalar tail handling covers non-multiple-of-4 lengths.
- 
-### Memory Lifecycle
-Two reset tiers: `resetState()` is the fast path called between `serialize()` cycles (clears tracking maps, resets cursor, keeps the buffer). `resetMemory()` is the full deep reset — zeros the used buffer region, resets all heap counters, invalidates view caches, clears both serialization and deserialization state, and optionally shrinks oversized buffers using a peak-usage heuristic (>4× initial size with <50% peak utilization triggers shrink).
- 
-### SIMD Optimization
-- 128-bit alignment for optimal memory access
-- Vectorized processing for numeric arrays
-- Automatic detection of SIMD-compatible data
- 
-### Type Detection
-- Ultra-fast type detection using bitwise operations
-- Optimized constructor lookup tables
-- Branchless optimization paths
- 
-### Encoding Strategy
-- Variable-length encoding for optimal space usage
-- Type-specific optimizations (ASCII vs UTF-8)
-- Packed arrays for homogeneous numeric data
- 
-## 🔧 API Reference
- 
-### Constructor Options
- 
-```javascript
-new TurboSerial({
-  compression: boolean,              // Enable compression (default: false)
-  deduplication: boolean,            // Enable object deduplication (default: true)
-  shareArrayBuffers: boolean,        // Share ArrayBuffer references (default: true)
-  simdOptimization: boolean,         // Enable SIMD optimizations (default: true)
-  detectCircular: boolean,           // Detect circular references (default: true)
-  allowFunction: boolean,            // Allow function storage/retrieval (default: false)
-  serializeFunctions: boolean,       // Capture and reconstruct function source (default: false)
-  preservePropertyDescriptors: boolean, // Preserve property descriptors (default: true)
-  memoryPoolSize: number             // Initial memory pool size (default: 65536)
-})
+| 0.5.0 and later | 8 | yes |
+| 0.3.3 – 0.4.1 | 7 | yes |
+| 0.3.0 – 0.3.2 | 6 | yes |
+| 0.2.2 and earlier | 5 | no |
+
+0.6.0 writes byte for byte what 0.5.2 writes, except for a few values that 0.5.2 damaged; the
+[changelog](CHANGELOG.md) lists them. Old and new releases can share a database.
+
+## Development
+
 ```
- 
-### Methods
- 
-#### `serialize(value: any): Uint8Array`
-Serializes a JavaScript value to a binary format.
- 
-#### `deserialize(buffer: ArrayBuffer | Uint8Array): any`
-Deserializes binary data back to a JavaScript value.
- 
-#### `resetMemory(opts?: object): TurboSerial`
-Full deep reset of all internal state. Zeros the pool buffer, clears serialization and deserialization tracking structures, invalidates typed view caches, and optionally shrinks oversized buffers. Returns `this` for chaining.
- 
-**Options:**
-- `shrink` (boolean, default `false`) — Shrink buffer if oversized
-- `zero` (boolean, default `true`) — Zero the used buffer region
-- `recreateDetector` (boolean, default `false`) — Rebuild type detector and SIMD processor
- 
-#### `resetState(): void`
-Lightweight reset called automatically between `serialize()` calls. Clears tracking maps and resets the write cursor without touching the underlying buffer.
- 
-## 🔒 Security
- 
-TurboSerial is **secure by default**. The `allowFunction` option defaults to `false`, which guarantees that no calls to `eval()` or `new Function()` are ever made during serialization or deserialization. Function-valued properties are silently omitted and deserialized as `undefined`.
- 
-To enable function serialization, you must explicitly opt in by setting both `allowFunction: true` and `serializeFunctions: true`. Only do this when you fully trust the source of the serialized data, as reconstructing functions from stored source strings can execute arbitrary code.
- 
-## 🤝 Contributing
- 
-Contributions are welcome! Please ensure all tests pass and add new tests for any new features.
- 
-```bash
-# Run tests
-npm test
- 
-# Build
-npm run build
- 
-# Benchmark
-npm run benchmark
+npm install
+npm run build        # dist/
+npm test             # Node; serve the folder and open /test/ to run the same suite in a browser
+npm run benchmark    # Node; or open /bench/
 ```
- 
-## 📄 License
- 
-MIT License - see LICENSE file for details.
- 
+
+The suite includes payloads written by past releases, thousands of random object graphs in every mode, and damaged
+payloads.
+
+## License
+
+MIT

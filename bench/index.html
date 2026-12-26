@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TurboSerial benchmark</title>
+<!-- Serve the repository root after `npm install`, e.g. `python3 -m http.server`, and open /bench/ -->
+<style>body{font:14px/1.5 system-ui;margin:2rem}iframe{display:none}</style>
+<h1>TurboSerial benchmark</h1>
+<p id="status"></p>
+<pre id="out"></pre>
+<script type="module">
+  import { measure, names, table } from "./measure.mjs";
+  const at = (name, file) => new URL(`../node_modules/${name}/${file}`, location.href).href;
+  const one = new URLSearchParams(location.search).get("library"), status = document.getElementById("status"), out = document.getElementById("out");
+  if (one) parent.postMessage({ one, result: await measure(one, at) }, "*");           // one library per frame: separate type feedback
+  else {
+    const results = {};
+    for (const name of names) {
+      status.textContent = `Measuring ${name} …`;
+      const frame = document.createElement("iframe");
+      const done = new Promise((ok) => addEventListener("message", (e) => ok(e.data.result), { once: true }));
+      frame.src = "?library=" + encodeURIComponent(name); document.body.append(frame);
+      results[name] = await done; frame.remove();
+    }
+    status.textContent = navigator.userAgent; out.textContent = table(results);
+    console.log(navigator.userAgent.match(/Chrome\/[\d.]+|Firefox\/[\d.]+|Version\/[\d.]+ Safari/) + "\n" + table(results)); console.log("__DONE__");
+  }
+</script>

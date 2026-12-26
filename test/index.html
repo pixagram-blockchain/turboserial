@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TurboSerial tests</title>
+<!-- Serve the repository root, e.g. `python3 -m http.server`, and open /test/ -->
+<style>body{font:14px/1.5 system-ui;margin:2rem;max-width:60rem}li.fail{color:#b00020;white-space:pre-wrap}li small{opacity:.6}</style>
+<h1>TurboSerial tests</h1>
+<p id="summary">Running…</p>
+<ol id="list"></ol>
+<script type="module">
+  import { cases, runAll } from "./suite.mjs";
+  const list = document.getElementById("list"), summary = document.getElementById("summary");
+  const failed = await runAll((name, error, ms) => {
+    const li = document.createElement("li"), small = document.createElement("small");
+    li.textContent = (error ? "FAIL " : "") + name + " "; small.textContent = `${ms.toFixed(0)} ms`; li.append(small);
+    if (error) { li.className = "fail"; li.append(`\n${error}\n${error.stack}`); console.error(`FAIL ${name}: ${error}`); }
+    list.append(li);
+  });
+  summary.textContent = `${cases.length - failed} of ${cases.length} passed in ${navigator.userAgent}`;
+  console.log(summary.textContent); console.log("__DONE__");
+</script>
